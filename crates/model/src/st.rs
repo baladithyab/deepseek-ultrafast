@@ -59,6 +59,25 @@ impl Checkpoint {
         Ok(Checkpoint { dir: dir.to_path_buf(), maps, tensors })
     }
 
+    /// Identifies the exact checkpoint files used by the loader, including their weights.
+    /// Checkpoint files must remain immutable while their mappings are in use.
+    pub fn fingerprint(&self) -> Result<String> {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .thread_name(|i| format!("checkpoint-hash-{i}"))
+            .build()?;
+        Ok(pool.install(|| {
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"deepseek-ultrafast-checkpoint-v1\0");
+            hash.update(&(self.maps.len() as u64).to_le_bytes());
+            for map in &self.maps {
+                hash.update(&(map.len() as u64).to_le_bytes());
+                hash.update_rayon(map);
+            }
+            hash.finalize().to_hex().to_string()
+        }))
+    }
+
     pub fn info(&self, name: &str) -> Result<&TensorInfo> {
         self.tensors.get(name).with_context(|| format!("tensor {name} not in checkpoint"))
     }
@@ -102,6 +121,29 @@ impl Checkpoint {
             "BF16" => b.chunks_exact(2).map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect(),
             d => bail!("{name}: cannot read {d} as f32"),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_identifies_weight_bytes_and_shard_boundaries() -> Result<()> {
+        let checkpoint = |parts: &[&[u8]], dir: &str| -> Result<Checkpoint> {
+            let maps = parts.iter().map(|part| {
+                let mut map = memmap2::MmapMut::map_anon(part.len())?;
+                map.copy_from_slice(part);
+                map.make_read_only()
+            }).collect::<std::io::Result<Vec<_>>>()?;
+            Ok(Checkpoint { dir: dir.into(), maps, tensors: HashMap::new() })
+        };
+        let original = checkpoint(&[b"header:weight-a", b"second-shard"], "/replica-a")?.fingerprint()?;
+        assert_eq!(original, checkpoint(&[b"header:weight-a", b"second-shard"], "/replica-b")?.fingerprint()?);
+        assert_ne!(original, checkpoint(&[b"header:weight-b", b"second-shard"], "/replica-a")?.fingerprint()?);
+        assert_ne!(original, checkpoint(&[b"header:weight-a", b"second-sharc"], "/replica-a")?.fingerprint()?);
+        assert_ne!(checkpoint(&[b"ab", b"c"], "/a")?.fingerprint()?, checkpoint(&[b"a", b"bc"], "/a")?.fingerprint()?);
+        Ok(())
     }
 }
 

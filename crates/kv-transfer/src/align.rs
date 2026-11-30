@@ -1,4 +1,4 @@
-use crate::{ImageSpan, Prompt};
+use crate::{ImageSpan, Prompt, TokenMatch};
 
 pub struct TokenText {
     bytes: Vec<Box<[u8]>>,
@@ -24,11 +24,14 @@ pub struct Aligned {
 }
 impl Aligned {
     pub fn prompt(&self) -> Prompt<'_> {
-        Prompt::new(&self.tokens, &self.images)
+        Prompt::new(&self.tokens, &self.images, TokenMatch::Exact)
     }
 }
 
 pub fn align(stored: &[i32], prompt: Prompt, text: &TokenText) -> Option<Aligned> {
+    if prompt.token_match == TokenMatch::Exact {
+        return None;
+    }
     let tokens = prompt.tokens;
     let d = stored.iter().zip(tokens).take_while(|(a, b)| a == b).count();
     if d >= stored.len() || d >= tokens.len() {
@@ -118,6 +121,10 @@ mod tests {
         assert_eq!((a.at, a.shift), (2, 2));
         let a = align(&[0, 1, 3], Prompt::text(&[2, 3, 4]), &text()).unwrap();
         assert_eq!(a.tokens, vec![0, 1, 3, 4]);
+        for tokens in [&prompt[..], &[2, 3, 4][..]] {
+            assert!(align(&stored, Prompt::new(tokens, &[], TokenMatch::Exact), &text()).is_none(),
+                    "explicit token IDs must not be replaced with another spelling");
+        }
     }
 
     #[test]
@@ -135,10 +142,10 @@ mod tests {
         let stored = [0, 1, 3, 4, 6];
         let prompt = [5, 4, 6, 0];
         let images = [span(2, 3)];
-        let a = align(&stored, Prompt::new(&prompt, &images), &text()).unwrap();
+        let a = align(&stored, Prompt::new(&prompt, &images, TokenMatch::SameText), &text()).unwrap();
         assert_eq!(a.tokens, vec![0, 1, 3, 4, 6, 0]);
         assert_eq!(a.images, vec![span(4, 5)]);
         let images = [span(0, 1)];
-        assert!(align(&[0, 1, 3, 4], Prompt::new(&[6, 4], &images), &text()).is_none());
+        assert!(align(&[0, 1, 3, 4], Prompt::new(&[6, 4], &images, TokenMatch::SameText), &text()).is_none());
     }
 }

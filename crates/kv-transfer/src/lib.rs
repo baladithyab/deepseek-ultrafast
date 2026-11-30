@@ -11,7 +11,7 @@ pub use align::{Aligned, TokenText, align};
 pub use directory::{DEFAULT_DIRECTORY_PREFIX, DEFAULT_REDIS_URL, Revision};
 pub use encoding::{Encoding, Segment};
 pub use rdma::{RdmaRequired, check_rdma, is_rdma_required};
-pub use snapshot::{ImageSpan, MAX_IMAGES, Manifest, Prompt, SAVED_TAIL, Snapshot, TAIL_READ, VERSION, digest, image_prefix, payload_digest};
+pub use snapshot::{ImageSpan, MAX_IMAGES, Manifest, Prompt, SAVED_TAIL, Snapshot, TAIL_READ, TokenMatch, VERSION, digest, image_prefix, payload_digest};
 
 use anyhow::{Result, ensure};
 use deepseek_ultrafast_logging::{Event as LogEvent, EvictionReason};

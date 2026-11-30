@@ -246,7 +246,7 @@ fn law(ranks: &mut [TestRank], chain: &Chain, steps: usize, top_p: f64, trials: 
         for r in ranks.iter() {
             r.dev.bind()?;
             r.stream.synchronize()?;
-            let out: Vec<i32> = r.out.download(6)?;
+            let out: Vec<i32> = r.out.download(0..6)?;
             let pick = out[..2].to_vec();
             match &first { Some(f) => ensure!(*f == pick, "{name}: TP ranks disagree: {f:?} vs {pick:?}"), None => first = Some(pick) }
             if r.io.rank == 0 && top_p < 1. { ensure!(out[4] == steps as i32 + 1 && out[5] == 0, "{name}: {} of {} rows took the fallback", out[5], out[4]); }
@@ -324,10 +324,10 @@ fn replay(ranks: &mut [TestRank], chain: &Chain, steps: usize, k: usize, name: &
         for r in ranks.iter() {
             r.dev.bind()?;
             r.stream.synchronize()?;
-            let out: Vec<i32> = r.out.download(10)?;
+            let out: Vec<i32> = r.out.download(0..10)?;
             ensure!(out[8] == 0 && out[9] == 0, "{name}: replay {i}: the counters were not reset: {:?}", &out[8..10]);
-            let seq: Vec<u32> = r.seq.download(1)?;
-            let sp: Vec<SampParams> = r.sp.download(1)?;
+            let seq: Vec<u32> = r.seq.download(0..1)?;
+            let sp: Vec<SampParams> = r.sp.download(0..1)?;
             ensure!(seq[0] as u64 == step0 + i as u64 + 1 && sp[0].step == step0 + i as u64 + 1, "{name}: replay {i}: call counter {} / step {} not advanced", seq[0], sp[0].step);
             let pick = out[..2].to_vec();
             match &first { Some(f) => ensure!(*f == pick, "{name}: replay {i}: TP ranks disagree"), None => first = Some(pick) }

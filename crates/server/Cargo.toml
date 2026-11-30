@@ -5,7 +5,7 @@ version.workspace = true
 
 [features]
 default = ["gpu"]
-gpu = ["dep:deepseek-ultrafast-cuda", "dep:deepseek-ultrafast-engine", "dep:deepseek-ultrafast-kv-transfer"]
+gpu = ["dep:deepseek-ultrafast-cuda", "dep:deepseek-ultrafast-engine", "deepseek-ultrafast-kv-transfer/rdma"]
 
 [[bin]]
 name = "serve"
@@ -20,7 +20,7 @@ axum = "0.8"
 deepseek-ultrafast-cuda = { path = "../cuda", optional = true }
 deepseek-ultrafast-engine = { path = "../engine", optional = true }
 deepseek-ultrafast-model = { path = "../model" }
-deepseek-ultrafast-kv-transfer = { path = "../kv-transfer", optional = true }
+deepseek-ultrafast-kv-transfer = { path = "../kv-transfer", default-features = false }
 deepseek-recipe = { git = "https://github.com/deepseek-ai/deepseek-recipe", rev = "8cadfede7063c896b944e7bae05daa3549ae97ea" }
 deepseek-recipe-core = { git = "https://github.com/deepseek-ai/deepseek-recipe", rev = "8cadfede7063c896b944e7bae05daa3549ae97ea" }
 deepseek-recipe-encoding = { git = "https://github.com/deepseek-ai/deepseek-recipe", rev = "8cadfede7063c896b944e7bae05daa3549ae97ea" }

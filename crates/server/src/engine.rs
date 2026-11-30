@@ -121,6 +121,7 @@ pub fn run(args: EngineArgs, incoming: Receiver<Job>, ready: std::sync::mpsc::Se
     anyhow::ensure!(tp > 0, "at least one GPU is required");
     let cfg = deepseek_ultrafast_engine::load_config(&args.ckpt)?;
     let ck = Checkpoint::open(&args.ckpt)?;
+    let checkpoint = ck.fingerprint()?;
     let engram = deepseek_ultrafast_engine::engram::EngramCell::new(&args.ckpt, &cfg);
     let shared = Shared { barrier: Barrier::new(tp), go: [AtomicBool::new(false), AtomicBool::new(false)], emitted: AtomicUsize::new(0), peer: OnceLock::new(), runtime, candidate: Mutex::new(None), job: Mutex::new(None), restore_ok: AtomicBool::new(true), pending: OnceLock::new(), max_seq: args.max_seq };
     let peers: Mutex<Vec<u64>> = Mutex::new(vec![0; tp]);
@@ -160,7 +161,7 @@ pub fn run(args: EngineArgs, incoming: Receiver<Job>, ready: std::sync::mpsc::Se
             }));
         }
         for r in 0..tp {
-            let (ck, engram, cfg, args, shared, peers, ctxs, ready, startup, startup_log, admission, fetch_ready) = (&ck, &engram, &cfg, &args, &shared, &peers, &ctxs, &ready, &startup, &startup_log, &admission, &fetch_ready);
+            let (ck, checkpoint, engram, cfg, args, shared, peers, ctxs, ready, startup, startup_log, admission, fetch_ready) = (&ck, &checkpoint, &engram, &cfg, &args, &shared, &peers, &ctxs, &ready, &startup, &startup_log, &admission, &fetch_ready);
             std::thread::Builder::new()
                 .stack_size(256 << 20)
                 .spawn_scoped(sc, move || {
@@ -195,7 +196,7 @@ pub fn run(args: EngineArgs, incoming: Receiver<Job>, ready: std::sync::mpsc::Se
                         if r == 0 {
                             startup_log.end(true);
                             let raw_max = kvstore::image_bytes(&w.rk, args.max_seq, deepseek_ultrafast_kv_transfer::SAVED_TAIL, false)?;
-                            let peer = Arc::new(shared.runtime.block_on(startup.start(raw_max))?);
+                            let peer = Arc::new(shared.runtime.block_on(startup.start(raw_max, checkpoint))?);
                             shared.peer.set(peer.clone()).map_err(|_| anyhow::anyhow!("peer initialized twice"))?;
                             let publisher = Publisher::new(&w.rk, peer.clone(), shared.runtime.clone())?;
                             shared.pending.set(publisher.pending()).map_err(|_| anyhow::anyhow!("publisher initialized twice"))?;
@@ -338,9 +339,9 @@ impl<'a> Worker<'a> {
             }
             let (_, _, committed) = self.rk.spec_snapshot_read(launched % 2)?;
             if committed > prev && rank0 && finish.is_none() {
-                let all = self.rk.read_out_nosync(committed as usize)?;
+                let next = self.rk.read_output_tokens(prev as usize..committed as usize)?;
                 let mut new: Vec<i32> = vec![];
-                for &t in &all[prev as usize..] {
+                for &t in &next {
                     new.push(t);
                     if job.stop_ids.contains(&t) {
                         finish = Some(Finish::Stop);

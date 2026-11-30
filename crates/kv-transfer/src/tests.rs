@@ -90,18 +90,18 @@ fn entries_serve_identical_images_and_stop_at_a_changed_one() {
     };
     let next = full_with(&entry, &[9, IM, IM, IM, 5, 6]);
     let b = span(10, 3, 2);
-    let selected = entry.select(Prompt::new(&next, &[a, b])).expect("hit");
+    let selected = entry.select(Prompt::new(&next, &[a, b], TokenMatch::Exact)).expect("hit");
     assert!(Arc::ptr_eq(selected, &entry.stored));
-    assert_eq!(selected.snapshot.manifest.reusable_prefix(Prompt::new(&next, &[a, b])), 9);
+    assert_eq!(selected.snapshot.manifest.reusable_prefix(Prompt::new(&next, &[a, b], TokenMatch::Exact)), 9);
     let changed = span(2, 3, 9);
-    let selected = entry.select(Prompt::new(&next, &[changed, b])).expect("the leading text");
-    assert_eq!(selected.snapshot.manifest.reusable_prefix(Prompt::new(&next, &[changed, b])), 2);
+    let selected = entry.select(Prompt::new(&next, &[changed, b], TokenMatch::Exact)).expect("the leading text");
+    assert_eq!(selected.snapshot.manifest.reusable_prefix(Prompt::new(&next, &[changed, b], TokenMatch::Exact)), 2);
     assert_eq!(entry.stored.snapshot.manifest.reusable_prefix(Prompt::text(&next)), 2);
     let mut rewrite = prompt.clone();
     rewrite.extend([70, 80]);
-    let selected = entry.select(Prompt::new(&rewrite, &[a])).expect("input");
-    assert_eq!(selected.snapshot.manifest.reusable_prefix(Prompt::new(&rewrite, &[a])), 7);
-    assert_eq!(entry.checkpoint.as_ref().unwrap().snapshot.manifest.reusable_prefix(Prompt::new(&rewrite, &[a])), 7);
+    let selected = entry.select(Prompt::new(&rewrite, &[a], TokenMatch::Exact)).expect("input");
+    assert_eq!(selected.snapshot.manifest.reusable_prefix(Prompt::new(&rewrite, &[a], TokenMatch::Exact)), 7);
+    assert_eq!(entry.checkpoint.as_ref().unwrap().snapshot.manifest.reusable_prefix(Prompt::new(&rewrite, &[a], TokenMatch::Exact)), 7);
     let lead = vec![IM, IM, IM, 3, 4, 7, 8];
     let front = span(0, 3, 1);
     let entry = Entry {
@@ -115,18 +115,18 @@ fn entries_serve_identical_images_and_stop_at_a_changed_one() {
     };
     assert!(entry.checkpoint_for(&later(vec![front]), 5).is_some());
     assert!(entry.checkpoint_for(&later(vec![span(0, 3, 9)]), 5).is_none());
-    assert!(entry.select(Prompt::new(&lead, &[front])).is_some());
-    assert!(entry.select(Prompt::new(&lead, &[span(0, 3, 9)])).is_none());
+    assert!(entry.select(Prompt::new(&lead, &[front], TokenMatch::Exact)).is_some());
+    assert!(entry.select(Prompt::new(&lead, &[span(0, 3, 9)], TokenMatch::Exact)).is_none());
     let other = span(0, 3, 9);
     let entry = Entry {
         stored: stored(lead.clone(), vec![other]), checkpoint: Some(stored(lead.clone(), vec![front])),
         revision: revision(1), used: 0, last_used: Instant::now(), session_id: None,
     };
-    let selected = entry.select(Prompt::new(&lead, &[front])).expect("the checkpoint's pixels");
+    let selected = entry.select(Prompt::new(&lead, &[front], TokenMatch::Exact)).expect("the checkpoint's pixels");
     assert!(Arc::ptr_eq(selected, entry.checkpoint.as_ref().unwrap()));
-    let selected = entry.select(Prompt::new(&lead, &[other])).expect("the current snapshot's pixels");
+    let selected = entry.select(Prompt::new(&lead, &[other], TokenMatch::Exact)).expect("the current snapshot's pixels");
     assert!(Arc::ptr_eq(selected, &entry.stored));
-    assert!(entry.select(Prompt::new(&lead, &[span(0, 3, 5)])).is_none());
+    assert!(entry.select(Prompt::new(&lead, &[span(0, 3, 5)], TokenMatch::Exact)).is_none());
 }
 fn full_with(entry: &Entry, tail: &[i32]) -> Vec<i32> {
     let mut next = entry.stored.snapshot.manifest.tokens.clone();

@@ -2,15 +2,12 @@ use anyhow::Result;
 use deepseek_ultrafast_kv_transfer::{Config, DEFAULT_DIRECTORY_PREFIX, DEFAULT_REDIS_URL, PeerCache, digest};
 use std::time::Duration;
 use crate::host_budget::{self, Settings, env};
+use deepseek_ultrafast_server::cache_identity;
 
 pub struct Options {
     config: Config,
     memory: Settings,
     profile: String,
-}
-
-fn fingerprint(profile: &str, woa64: &str) -> String {
-    digest(format!("{profile}\0woa64={woa64}").as_bytes())
 }
 
 fn decode_numerics() -> String {
@@ -51,33 +48,22 @@ impl Options {
         self
     }
 
-    fn fingerprint(&self) -> String {
-        fingerprint(&self.profile, &decode_numerics())
+    fn fingerprint(&self, checkpoint: &str) -> String {
+        cache_identity::fingerprint(&self.profile, &decode_numerics(), checkpoint)
     }
 
-    pub async fn start(&self, raw_image_max: usize) -> Result<PeerCache> {
+    pub async fn start(&self, raw_image_max: usize, checkpoint: &str) -> Result<PeerCache> {
         let available = host_budget::sample()?;
         let budget = self.memory.resolve(available.effective, raw_image_max)?;
         deepseek_ultrafast_logging::diagnostic!("KV host budget after ALL-rank CUDA graph warmup: host_available={} effective_available={} fraction={} gross={} payload_lru={} max_snapshot={} registered_limit={} heap_slack={} fp4={} cgroup_limits={:?}",
             available.host, available.effective, Settings::FRACTION, budget.gross, budget.cache,
             budget.snapshot, budget.registered, budget.heap_slack, true, available.limits);
         let mut config = self.config.clone();
-        config.fingerprint = self.fingerprint();
+        config.fingerprint = self.fingerprint(checkpoint);
         deepseek_ultrafast_logging::diagnostic!("KV snapshot profile: decode numerics {} (fingerprint {})", decode_numerics(), config.fingerprint);
         config.max_bytes = budget.cache;
         config.max_snapshot_bytes = budget.snapshot;
         config.rdma_bytes = budget.registered;
         PeerCache::start(config).await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn fingerprint_carries_the_resolved_wo_a_tiling() {
-        let p = "deepseek-ultrafast-kv-snapshot-v3-image-v2\0ns\0tp=4";
-        assert_ne!(super::fingerprint(p, "2048x4096/8:1"), super::fingerprint(p, "2048x4096/8:0"));
-        assert_ne!(super::fingerprint(p, "2048x4096/8:1"), super::fingerprint(p, "-"));
-        assert_eq!(super::fingerprint(p, "2048x4096/8:1"), super::fingerprint(p, "2048x4096/8:1"));
     }
 }

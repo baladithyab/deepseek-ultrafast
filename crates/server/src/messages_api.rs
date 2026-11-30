@@ -65,7 +65,7 @@ pub(super) async fn create_message(
             .await
             .map_err(image_error)?;
     trace.parsed(tokens.len());
-    let g = submit(&app, RequestContext { trace: trace.clone(), ingress }, tokens, &sampling, None, images)?;
+    let g = submit(&app, RequestContext { trace: trace.clone(), ingress }, tokens, &sampling, None, images, TokenMatch::SameText)?;
     let headers = session_headers(&g);
     let failed = g.failed.clone();
     let (id, model) = (rand_id("msg_"), app.model.clone());

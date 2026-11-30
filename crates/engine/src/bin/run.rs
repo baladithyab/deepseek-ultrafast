@@ -214,7 +214,7 @@ fn samp_test(rk: &mut Rank, r: usize, cfg: &Config, barrier: &Barrier, shards: &
         gs.launch(&rk.stream)?;
         let (_, acc, committed) = rk.spec_stats()?;
         stepsum += acc as usize;
-        let o = rk.read_out_nosync(committed as usize)?;
+        let o = rk.read_output_tokens(0..committed as usize)?;
         spec.push(o[0]);
     }
     let meta0 = Meta { pos: plen as i32, m: 1, tokens: { let mut t = [0i32; 16]; t[0] = tok; t } };

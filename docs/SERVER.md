@@ -7,7 +7,12 @@ persistence: `redis-server --save '' --appendonly no`), an active RDMA port (eve
 port is used; `UCX_NET_DEVICES` restricts them), and an address peers can reach for KV transfer:
 `DSUF_KV_HOST` (default: the machine's first network address, as `hostname -I` lists it) and
 `DSUF_KV_PORT` (default 19500). Replicas share KV only with an identical model, tokenizer, `--max-seq`, GPU count
-and decode numerics.
+and decode numerics. Cache identity includes a BLAKE3 digest of the complete checkpoint
+shard contents and boundaries, computed once at startup with four hashing workers.
+Keep checkpoint files immutable while the server is running. Changing any checkpoint
+shard gives the replica a separate cache namespace; replicas using the previous
+fingerprint calculation cannot share caches with this version. Startup includes a
+full read of the checkpoint shards before weights are loaded onto the GPUs.
 Generation requests accept the conversation ID as `X-Session-ID`, `Session-ID`, or the
 `X-Claude-Code-Session-ID` / `X-DeepSeek-Harness-Session-ID` that Claude Code and DeepSeek Harness send. Multi-turn requests without one return HTTP 400; a headerless single-turn request gets a generated ID. Blank or
 ambiguous IDs also return HTTP 400. JSON/SSE responses return the selected ID and its
@@ -65,6 +70,10 @@ reuse retained encoder outputs where available; decoder replay KV is never prefi
   - `tools` with `tool_choice` auto / none / required / a named function. Required/named choices use recipe's normal tool-call parsing.
   - Literal `<｜image｜>` and `<｜deepseek_image｜>` strings in text, reasoning, tool results, schemas and historical JSON arguments are preserved as ordinary text tokens, never image slots. Real image blocks are supported through recipe's resolver and the checkpoint vision tower; image limits follow the recipe and checkpoint vision configuration.
 - **`POST /v1/completions`**: `prompt` as a string or token ids, streamed or not. `max_tokens` defaults to 16 here, as in OpenAI.
+  Cache reuse preserves the exact token sequence, including explicitly supplied token IDs.
+  The conversation APIs (Chat Completions, Responses, and Messages) may retain a cached
+  tokenization of identical text when extending an existing conversation; raw Completions
+  does not perform that alignment.
 - **Common parameters:**
   - `temperature` and `top_p` are fixed at 1; other values are rejected. `seed` sets the
     random stream.

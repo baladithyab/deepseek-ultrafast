@@ -867,6 +867,7 @@ name = "deepseek-ultrafast-model"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "half",
  "memmap2",
  "rayon",

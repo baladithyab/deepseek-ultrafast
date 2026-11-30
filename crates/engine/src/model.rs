@@ -2404,12 +2404,12 @@ impl Rank {
 
     pub fn read_next(&self, m: usize) -> Result<Vec<i32>> {
         self.stream.synchronize()?;
-        cu::download(self.b.next, m)
+        cu::download(self.b.next, 0..m)
     }
 
     pub fn read_h(&self, m: usize) -> Result<Vec<u16>> {
         self.stream.synchronize()?;
-        cu::download(self.hbuf(), m * 4 * self.cfg.dim)
+        cu::download(self.hbuf(), 0..m * 4 * self.cfg.dim)
     }
 
     pub fn read_last_logits(&self) -> Result<Vec<f32>> {
@@ -2421,7 +2421,7 @@ impl Rank {
     pub fn read_logits(&self, m: usize) -> Result<Vec<f32>> {
         self.stream.synchronize()?;
         let (v, ld) = (self.cfg.vocab_size / self.tp, self.w.head.n);
-        let all: Vec<f32> = cu::download(self.b.logits, m * ld)?;
+        let all: Vec<f32> = cu::download(self.b.logits, 0..m * ld)?;
         Ok((0..m).flat_map(|i| all[i * ld..i * ld + v].iter().copied()).collect())
     }
 
@@ -2431,7 +2431,7 @@ impl Rank {
 
     pub fn read_out(&self, n: usize) -> Result<Vec<i32>> {
         self.stream.synchronize()?;
-        cu::download(self.b.out_tokens, n)
+        self.read_output_tokens(0..n)
     }
 
     pub fn inject(&mut self, h: &[u16], pre: &[f32]) -> Result<()> {
@@ -3225,7 +3225,7 @@ impl Rank {
             ensure!(c.dim <= 5120 && c.dim % 4 == 0 && eg.wkv.n % 4 == 0, "engram_apply_peer: dim <= 5120, float4 parts");
             let mut q = EgPeers { epoch: self.eng_epoch + (ei * 4) as u64, shard: eg.shard_rows as i64, tp: self.tp as i32, nloc: eg.wkv.n as i32, ..Default::default() };
             for (r, &pb) in self.peers.iter().enumerate() {
-                let d: Vec<u64> = cu::download(pb + self.comm.dir_off + (ei * 32) as u64, 4)?;
+                let d: Vec<u64> = cu::download(pb + self.comm.dir_off + (ei * 32) as u64, 0..4)?;
                 ensure!(d.iter().all(|&x| x != 0), "engram directory of rank {r} not set");
                 (q.table[r], q.scales[r], q.part[r], q.flag[r]) = (d[0], d[1], d[2], d[3]);
             }
@@ -4078,19 +4078,20 @@ impl Rank {
     pub fn spec_snapshot_read(&self, slot: usize) -> Result<(i32, i32, i32)> {
         let sn = self.spec_snap.borrow();
         sn[slot].1.synchronize()?;
-        let v: Vec<i32> = cu::download(sn[slot].0, 4)?;
+        let v: Vec<i32> = cu::download(sn[slot].0, 0..4)?;
         Ok((v[1], v[2], v[3]))
     }
 
-    pub fn read_out_nosync(&self, n: usize) -> Result<Vec<i32>> {
-        cu::download(self.b.out_tokens, n)
+    pub fn read_output_tokens(&self, range: std::ops::Range<usize>) -> Result<Vec<i32>> {
+        ensure!(range.end <= OUT_CAP, "output read exceeds token buffer capacity");
+        cu::download(self.b.out_tokens, range)
     }
 
     pub fn finish_decode_cache_with_stats(&mut self, prompt: &[i32], first: i32, emitted: usize, chunk: usize) -> Result<(Vec<i32>, [i32; 3])> {
         let (steps, accepted_drafts, committed) = self.spec_stats()?;
         ensure!(committed >= 0, "negative speculative commit count");
         let (end, forwarded) = crate::decode_cache::boundary(prompt.len(), emitted, committed as usize, self.max_seq)?;
-        let accepted = if emitted > 1 { self.read_out_nosync(emitted - 1)? } else { vec![] };
+        let accepted = if emitted > 1 { self.read_output_tokens(0..emitted - 1)? } else { vec![] };
         let tokens = crate::decode_cache::tokens(prompt, first, emitted, &accepted)?;
         if forwarded < end {
             self.prefill(&tokens, forwarded, chunk)?;
@@ -4100,7 +4101,7 @@ impl Rank {
 
     pub fn spec_stats(&self) -> Result<(i32, i32, i32)> {
         self.stream.synchronize()?;
-        let v: Vec<i32> = cu::download(self.b.spec_state, 4)?;
+        let v: Vec<i32> = cu::download(self.b.spec_state, 0..4)?;
         Ok((v[1], v[2], v[3]))
     }
 }

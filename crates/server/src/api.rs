@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use deepseek_ultrafast_kv_transfer::TokenMatch;
 use tokenizers::pipeline::Tokenizer;
 use tokio::sync::mpsc;
 
@@ -316,7 +317,7 @@ fn output_budget(requested: Option<usize>, default: Option<usize>, limit: usize)
     }
 }
 
-fn submit(app: &Arc<App>, context: RequestContext, tokens: Vec<i32>, s: &Sampling, default_max: Option<usize>, images: Option<Arc<crate::images::Images>>) -> Result<Gen, ApiError> {
+fn submit(app: &Arc<App>, context: RequestContext, tokens: Vec<i32>, s: &Sampling, default_max: Option<usize>, images: Option<Arc<crate::images::Images>>, token_match: TokenMatch) -> Result<Gen, ApiError> {
     let RequestContext { trace, ingress: Ingress { session } } = context;
     if images.is_none() && tokens.contains(&deepseek_ultrafast_model::vision::IMAGE_TOKEN) {
         return Err(bad("image token IDs require image content on Chat Completions, Responses or Messages"));
@@ -348,7 +349,7 @@ fn submit(app: &Arc<App>, context: RequestContext, tokens: Vec<i32>, s: &Samplin
     trace.session(&session, session_source);
     let (tx, rx) = mpsc::unbounded_channel();
     let cancel = Arc::new(AtomicBool::new(false));
-    let job = Job { trace: trace.clone(), session: session.clone(), images, tokens: Arc::new(tokens), max_new, seed, stop_ids: Arc::new(vec![app.eos]), cancel: cancel.clone(), events: tx };
+    let job = Job { trace: trace.clone(), session: session.clone(), images, tokens: Arc::new(tokens), token_match, max_new, seed, stop_ids: Arc::new(vec![app.eos]), cancel: cancel.clone(), events: tx };
     app.jobs.send(job).map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "engine stopped".into()))?;
     Ok(Gen {
         trace, output: Output::default(),
@@ -394,7 +395,7 @@ async fn chat_completions(State(app): State<Arc<App>>, Extension(trace): Extensi
     let (tokens, images) = crate::images::prepare(app.tok.clone(), prepared.prompt, prepared.literal_breaks, prepared.image_offsets, prepared.image_sources, app.max_seq).await.map_err(image_error)?;
     let request = prepared.request;
     trace.parsed(tokens.len());
-    let g = submit(&app, RequestContext { trace: trace.clone(), ingress }, tokens, &sampling, None, images)?;
+    let g = submit(&app, RequestContext { trace: trace.clone(), ingress }, tokens, &sampling, None, images, TokenMatch::SameText)?;
     let headers = session_headers(&g);
     let (id, created, model) = (rand_id("chatcmpl-"), now(), app.model.clone());
     let chunks = chat::responses(request, g.into_inference(), id.clone(), model.clone());
@@ -468,7 +469,7 @@ async fn create_response(State(app): State<Arc<App>>, Extension(trace): Extensio
     };
     let (tokens, images) = crate::images::prepare(app.tok.clone(), prepared.prompt, prepared.literal_breaks, prepared.image_offsets, prepared.image_sources, app.max_seq).await.map_err(image_error)?;
     trace.parsed(tokens.len());
-    let g = submit(&app, RequestContext { trace: trace.clone(), ingress }, tokens, &sampling, None, images).map_err(|mut e| {
+    let g = submit(&app, RequestContext { trace: trace.clone(), ingress }, tokens, &sampling, None, images, TokenMatch::SameText).map_err(|mut e| {
         e.1 = e.1.replace("max_tokens", "max_output_tokens");
         e
     })?;
@@ -548,7 +549,7 @@ async fn completions(State(app): State<Arc<App>>, Extension(trace): Extension<Tr
         return Err(bad("prompt: token id out of range"));
     }
     trace.parsed(tokens.len());
-    let mut g = submit(&app, RequestContext { trace: trace.clone(), ingress }, tokens, &req.s, Some(16), None)?;
+    let mut g = submit(&app, RequestContext { trace: trace.clone(), ingress }, tokens, &req.s, Some(16), None, TokenMatch::Exact)?;
     let headers = session_headers(&g);
     let (id, created, model) = (rand_id("cmpl-"), now(), app.model.clone());
     if req.s.stream {
@@ -628,3 +629,7 @@ mod session_id_tests {
         assert!(session_id(&headers(&[("x-deepseek-harness-session-id", " ")])).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "api_tests.rs"]
+mod tests;

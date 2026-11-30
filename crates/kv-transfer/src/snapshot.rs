@@ -41,14 +41,24 @@ pub struct ImageSpan {
 }
 pub const MAX_IMAGES: usize = 1024;
 
+/// Whether cache reuse must preserve the caller's exact token sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenMatch {
+    Exact,
+    SameText,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Prompt<'a> {
     pub tokens: &'a [i32],
     pub images: &'a [ImageSpan],
+    pub token_match: TokenMatch,
 }
 impl<'a> Prompt<'a> {
-    pub fn text(tokens: &'a [i32]) -> Self { Self { tokens, images: &[] } }
-    pub fn new(tokens: &'a [i32], images: &'a [ImageSpan]) -> Self { Self { tokens, images } }
+    pub fn text(tokens: &'a [i32]) -> Self { Self::new(tokens, &[], TokenMatch::SameText) }
+    pub fn new(tokens: &'a [i32], images: &'a [ImageSpan], token_match: TokenMatch) -> Self {
+        Self { tokens, images, token_match }
+    }
 }
 
 pub fn image_prefix(mut prefix: usize, stored: &[ImageSpan], requested: &[ImageSpan]) -> usize {
@@ -169,7 +179,7 @@ impl Manifest {
 
     pub fn prefix(&self, n: usize) -> Prompt<'_> {
         let images = self.images.iter().take_while(|im| im.end <= n).count();
-        Prompt { tokens: &self.tokens[..n.min(self.tokens.len())], images: &self.images[..images] }
+        Prompt::new(&self.tokens[..n.min(self.tokens.len())], &self.images[..images], TokenMatch::Exact)
     }
 }
 
@@ -318,29 +328,29 @@ mod tests {
         let mut m = s.manifest.clone();
         m.images = stored.to_vec();
         m.validate("p", 2000, 10).unwrap();
-        assert_eq!(m.reusable_prefix(Prompt::new(&tokens, &stored)), 999);
-        assert_eq!(m.reusable_prefix(Prompt::new(&tokens, &[span(100, 10, 1), span(500, 20, 3)])), 500);
-        assert_eq!(m.reusable_prefix(Prompt::new(&tokens, &[span(100, 10, 1), ImageSpan { width: 4, ..span(500, 20, 2) }])), 500);
-        assert_eq!(m.reusable_prefix(Prompt::new(&tokens, &[span(100, 10, 1), span(490, 20, 2)])), 490);
-        assert_eq!(m.reusable_prefix(Prompt::new(&tokens, &[span(100, 10, 1)])), 500);
-        assert_eq!(m.reusable_prefix(Prompt::new(&tokens, &[span(100, 10, 1), span(300, 5, 4), span(500, 20, 2)])), 300);
-        assert_eq!(m.reusable_prefix(Prompt::new(&tokens, &[span(100, 10, 3), span(500, 20, 2)])), 100);
+        assert_eq!(m.reusable_prefix(Prompt::new(&tokens, &stored, TokenMatch::Exact)), 999);
+        assert_eq!(m.reusable_prefix(Prompt::new(&tokens, &[span(100, 10, 1), span(500, 20, 3)], TokenMatch::Exact)), 500);
+        assert_eq!(m.reusable_prefix(Prompt::new(&tokens, &[span(100, 10, 1), ImageSpan { width: 4, ..span(500, 20, 2) }], TokenMatch::Exact)), 500);
+        assert_eq!(m.reusable_prefix(Prompt::new(&tokens, &[span(100, 10, 1), span(490, 20, 2)], TokenMatch::Exact)), 490);
+        assert_eq!(m.reusable_prefix(Prompt::new(&tokens, &[span(100, 10, 1)], TokenMatch::Exact)), 500);
+        assert_eq!(m.reusable_prefix(Prompt::new(&tokens, &[span(100, 10, 1), span(300, 5, 4), span(500, 20, 2)], TokenMatch::Exact)), 300);
+        assert_eq!(m.reusable_prefix(Prompt::new(&tokens, &[span(100, 10, 3), span(500, 20, 2)], TokenMatch::Exact)), 100);
         assert_eq!(m.reusable_prefix(Prompt::text(&tokens)), 100);
         let mut text = s.manifest.clone();
         text.images.clear();
-        assert_eq!(text.reusable_prefix(Prompt::new(&tokens, &stored)), 100);
-        assert_eq!(m.reusable_prefix(Prompt::new(&tokens[..400], &[span(100, 10, 1)])), 399);
+        assert_eq!(text.reusable_prefix(Prompt::new(&tokens, &stored, TokenMatch::Exact)), 100);
+        assert_eq!(m.reusable_prefix(Prompt::new(&tokens[..400], &[span(100, 10, 1)], TokenMatch::Exact)), 399);
         let mut longer = tokens.clone();
         longer.extend(std::iter::repeat_n(129264, 10));
         longer.push(7);
-        assert_eq!(m.reusable_prefix(Prompt::new(&longer, &[span(100, 10, 1), span(500, 20, 2), span(1000, 10, 5)])), 1000);
+        assert_eq!(m.reusable_prefix(Prompt::new(&longer, &[span(100, 10, 1), span(500, 20, 2), span(1000, 10, 5)], TokenMatch::Exact)), 1000);
         assert_eq!(m.prefix(505).images.len(), 1);
         assert_eq!(m.prefix(520).images.len(), 2);
         assert_eq!(m.prefix(520).tokens.len(), 520);
         let mut tail = m.clone();
         tail.tail_start = 400;
-        assert_eq!(tail.reusable_prefix(Prompt::new(&tokens, &stored)), 999);
-        assert_eq!(tail.reusable_prefix(Prompt::new(&tokens, &[span(100, 10, 1), span(500, 20, 3)])), 0);
+        assert_eq!(tail.reusable_prefix(Prompt::new(&tokens, &stored, TokenMatch::Exact)), 999);
+        assert_eq!(tail.reusable_prefix(Prompt::new(&tokens, &[span(100, 10, 1), span(500, 20, 3)], TokenMatch::Exact)), 0);
     }
 
     #[test]

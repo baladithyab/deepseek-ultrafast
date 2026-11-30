@@ -1,4 +1,5 @@
 use deepseek_ultrafast_model::limits::{MAX_M, OUT_CAP};
+use deepseek_ultrafast_kv_transfer::TokenMatch;
 use std::sync::{Arc, atomic::AtomicBool};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -8,6 +9,7 @@ pub struct Job {
     pub session: String,
     pub images: Option<Arc<crate::image_identity::Images>>,
     pub tokens: Arc<Vec<i32>>,
+    pub token_match: TokenMatch,
     pub max_new: usize,
     pub seed: u64,
     pub stop_ids: Arc<Vec<i32>>,
@@ -16,7 +18,7 @@ pub struct Job {
 }
 impl Job {
     pub fn prompt(&self) -> deepseek_ultrafast_kv_transfer::Prompt<'_> {
-        deepseek_ultrafast_kv_transfer::Prompt::new(&self.tokens, self.spans())
+        deepseek_ultrafast_kv_transfer::Prompt::new(&self.tokens, self.spans(), self.token_match)
     }
     pub fn spans(&self) -> &[deepseek_ultrafast_kv_transfer::ImageSpan] {
         self.images.as_ref().map_or(&[], |v| &v.spans)

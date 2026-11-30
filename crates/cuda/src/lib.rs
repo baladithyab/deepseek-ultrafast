@@ -1,6 +1,7 @@
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 pub use cudarc::driver::sys;
 use std::ffi::{CString, c_void};
+use std::ops::Range;
 use std::ptr::{null, null_mut};
 
 pub mod profile;
@@ -178,8 +179,10 @@ impl Buffer {
         legacy_fence()
     }
 
-    pub fn download<T: Copy + Default>(&self, n: usize) -> Result<Vec<T>> {
-        download(self.ptr, n)
+    pub fn download<T: Copy + Default>(&self, range: Range<usize>) -> Result<Vec<T>> {
+        ensure!(range.end.checked_mul(std::mem::size_of::<T>()).is_some_and(|end| end <= self.bytes),
+                "download range exceeds the buffer");
+        download(self.ptr, range)
     }
 }
 
@@ -189,11 +192,20 @@ impl Drop for Buffer {
     }
 }
 
-pub fn download<T: Copy + Default>(ptr: DevPtr, n: usize) -> Result<Vec<T>> {
+/// Copies an element range. The caller must ensure that the source allocation
+/// covers the range and that GPU writes to it have completed.
+pub fn download<T: Copy + Default>(ptr: DevPtr, range: Range<usize>) -> Result<Vec<T>> {
+    let n = range.end.checked_sub(range.start).context("reversed download range")?;
+    let element_bytes = std::mem::size_of::<T>();
+    ensure!(element_bytes > 0, "cannot download zero-sized elements");
+    let begin = range.start.checked_mul(element_bytes).context("download offset overflow")?;
+    let end = range.end.checked_mul(element_bytes).context("download size overflow")?;
+    let source = ptr.checked_add(u64::try_from(begin)?).context("download address overflow")?;
+    ptr.checked_add(u64::try_from(end)?).context("download address overflow")?;
     let mut v = vec![T::default(); n];
-    let bytes = n * std::mem::size_of::<T>();
+    let bytes = end - begin;
     if bytes > 0 {
-        ck!(sys::cuMemcpyDtoH_v2(v.as_mut_ptr() as *mut c_void, ptr, bytes))?;
+        ck!(sys::cuMemcpyDtoH_v2(v.as_mut_ptr() as *mut c_void, source, bytes))?;
     }
     Ok(v)
 }
@@ -834,6 +846,36 @@ mod tests {
     const PTX: &str = ".version 8.0\n.target sm_90\n.address_size 64\n.visible .entry k(.param .u64 p)\n{\n.reg .b64 %rd<3>;\n.reg .b32 %r<2>;\nld.param.u64 %rd1, [p];\ncvta.to.global.u64 %rd2, %rd1;\nmov.u32 %r1, 7;\nst.global.u32 [%rd2], %r1;\nret;\n}\n";
 
     #[test]
+    fn download_validates_ranges_before_accessing_the_device() {
+        assert!(download::<i32>(0, Range { start: 5, end: 4 }).is_err());
+        assert!(download::<i32>(0, usize::MAX..usize::MAX).is_err());
+        assert!(download::<i32>(0, 0..usize::MAX).is_err());
+        assert!(download::<i32>(u64::MAX - 3, 0..1).is_err());
+        assert!(download::<()>(0, 0..1).is_err());
+        assert_eq!(download::<i32>(0, 5..5).unwrap(), Vec::<i32>::new());
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA GPU and CUDA driver"]
+    fn download_reads_each_output_token_once() -> Result<()> {
+        init()?;
+        let _device = Device::new(0)?;
+        let tokens: Vec<i32> = (0..17).collect();
+        let buffer = Buffer::from_host(&tokens)?;
+        let mut read = 0;
+        let mut output = Vec::new();
+        for committed in [5, 5, 11, 17] {
+            let next = buffer.download::<i32>(read..committed)?;
+            assert_eq!(next, tokens[read..committed]);
+            output.extend(next);
+            read = committed;
+        }
+        assert_eq!(output, tokens);
+        assert!(buffer.download::<i32>(17..18).is_err());
+        Ok(())
+    }
+
+    #[test]
     #[ignore]
     fn launch_on_device() -> Result<()> {
         init()?;
@@ -846,7 +888,7 @@ mod tests {
         let cfg = Launch::new(1, 32).pdl(true);
         launch(&f, &cfg, &s, Args::new().ptr(out.ptr))?;
         s.synchronize()?;
-        assert_eq!(out.download::<u32>(1)?[0], 7);
+        assert_eq!(out.download::<u32>(0..1)?[0], 7);
         let mut one = cfg;
         one.cluster = Some((1, 1, 1));
         println!("blocks/SM {} co-resident CTAs (cluster 1) {:?}", f.max_active_blocks_per_sm(32, 0)?, max_active_clusters(&f, &one).map_err(|e| e.to_string()));

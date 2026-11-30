@@ -1,4 +1,5 @@
 pub mod api;
+pub mod cache_identity;
 pub mod chat;
 pub mod generation;
 pub mod request_log;
