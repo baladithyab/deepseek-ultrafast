@@ -12,7 +12,7 @@ shard contents and boundaries, computed once at startup with four hashing worker
 Keep checkpoint files immutable while the server is running. Changing any checkpoint
 shard gives the replica a separate cache namespace; replicas using the previous
 fingerprint calculation cannot share caches with this version. Startup includes a
-full read of the checkpoint shards before weights are loaded onto the GPUs.
+full read of the checkpoint shards, which runs while the weights are loaded onto the GPUs.
 Generation requests accept the conversation ID as `X-Session-ID`, `Session-ID`, or the
 `X-Claude-Code-Session-ID` / `X-DeepSeek-Harness-Session-ID` that Claude Code and DeepSeek Harness send. Multi-turn requests without one return HTTP 400; a headerless single-turn request gets a generated ID. Blank or
 ambiguous IDs also return HTTP 400. JSON/SSE responses return the selected ID and its
