@@ -1,7 +1,9 @@
 use deepseek_ultrafast_model::limits::{MAX_M, OUT_CAP};
 use deepseek_ultrafast_kv_transfer::TokenMatch;
 use std::sync::{Arc, Mutex, atomic::AtomicBool, mpsc::Sender};
-use tokio::sync::mpsc::UnboundedSender;
+
+mod job_events;
+pub use job_events::{BoundedEvents, Event, EventOverflow, Finish, JobEvents};
 
 /// Shared admission handle. Closing it disconnects the queue even if a caller retains a clone.
 #[derive(Clone)]
@@ -35,7 +37,7 @@ pub struct Job {
     pub seed: u64,
     pub stop_ids: Arc<Vec<i32>>,
     pub cancel: Arc<AtomicBool>,
-    pub events: UnboundedSender<Event>,
+    pub events: JobEvents,
 }
 impl Job {
     pub fn prompt(&self) -> deepseek_ultrafast_kv_transfer::Prompt<'_> {
@@ -56,25 +58,6 @@ impl crate::request_queue::Request for Job {
     fn cancelled(&self) -> bool { self.cancel.load(std::sync::atomic::Ordering::Relaxed) }
     fn discard(self) { self.done(Finish::Cancelled, 0); }
 }
-#[derive(Debug)]
-pub enum Event {
-    Started {
-        prompt_tokens: usize,
-        cached_tokens: usize,
-    },
-    Tokens(Vec<i32>),
-    Done {
-        finish: Finish,
-        completion_tokens: usize,
-    },
-}
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Finish {
-    Stop,
-    Length,
-    Cancelled,
-}
-
 pub fn max_new_limit(n: usize, max_seq: usize) -> usize {
     max_seq
         .saturating_sub(n + 4 * MAX_M)
@@ -84,8 +67,6 @@ pub fn max_new_limit(n: usize, max_seq: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-
     #[test]
     fn closing_admission_drains_accepted_work_and_fences_retained_handles() {
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -102,7 +83,7 @@ mod tests {
             seed: 0,
             stop_ids: Arc::new(vec![0]),
             cancel: Arc::default(),
-            events,
+            events: events.into(),
         };
         assert!(retained.send(job.clone()).is_ok());
         sender.close();
@@ -110,6 +91,7 @@ mod tests {
         assert_eq!(receiver.recv().unwrap().session, "one");
         assert!(matches!(receiver.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
     }
+
     #[test]
     fn output_budget_reserves_speculative_headroom() {
         let context = 1048576;

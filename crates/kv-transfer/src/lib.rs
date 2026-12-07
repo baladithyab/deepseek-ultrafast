@@ -924,6 +924,20 @@ impl PeerCache {
         evictions.into_iter().for_each(deepseek_ultrafast_logging::emit);
         outcome
     }
+    /// Clears the process-local store. Rotating the epoch also rejects snapshots from
+    /// a publisher that was already finishing a capture when reset was requested.
+    pub async fn clear_local(&self) -> Result<()> {
+        let Backend::Local(local) = &self.backend else {
+            anyhow::bail!("a local reset is not supported in peer cache mode");
+        };
+        let mut state = self.state.lock().await;
+        ensure!(state.watching, "{}", self.backend.closed());
+        let mut ledger = local.ledger();
+        *ledger = Ledger::new(ledger.capacity);
+        state.epoch(ledger.epoch);
+        Ok(())
+    }
+
     pub async fn shutdown(&self) {
         if let Backend::Peer(net) = &self.backend {
             net.closing.store(true, Ordering::Release);

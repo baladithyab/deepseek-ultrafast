@@ -349,7 +349,7 @@ fn submit(app: &Arc<App>, context: RequestContext, tokens: Vec<i32>, s: &Samplin
     trace.session(&session, session_source);
     let (tx, rx) = mpsc::unbounded_channel();
     let cancel = Arc::new(AtomicBool::new(false));
-    let job = Job { trace: trace.clone(), session: session.clone(), images, tokens: Arc::new(tokens), token_match, max_new, seed, stop_ids: Arc::new(vec![app.eos]), cancel: cancel.clone(), events: tx };
+    let job = Job { trace: trace.clone(), session: session.clone(), images, tokens: Arc::new(tokens), token_match, max_new, seed, stop_ids: Arc::new(vec![app.eos]), cancel: cancel.clone(), events: tx.into() };
     app.jobs.send(job).map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "engine stopped".into()))?;
     Ok(Gen {
         trace, output: Output::default(),

@@ -102,9 +102,18 @@ impl EngineRuntime {
     /// Validates `args`, loads the model on `args.gpus` and blocks until the engine can take requests (minutes for a
     /// full checkpoint). Call it from a thread that may block and is not inside a tokio runtime.
     ///
-    /// Failures here are returned as `Err` and leave no thread behind; failures after the rank threads start kill the
-    /// process (see the module documentation). The KV option setup is the checked `peer::Options::new` path.
+    /// Startup errors before rank threads are spawned return `Err`; rank errors thereafter
+    /// kill the process (see the module documentation).
     pub fn start(args: EngineArgs) -> Result<Self> {
+        Self::start_with_mode(args, peer::Mode::from_env()?)
+    }
+
+    /// Starts with process-local KV regardless of the host's `DSUF_KV_MODE` or Redis settings.
+    pub fn start_local(args: EngineArgs) -> Result<Self> {
+        Self::start_with_mode(args, peer::Mode::Local)
+    }
+
+    fn start_with_mode(args: EngineArgs, mode: peer::Mode) -> Result<Self> {
         args.validate()?;
         deepseek_ultrafast_model::st::require_checkpoint(&args.ckpt)?;
         deepseek_ultrafast_cuda::init()?;
@@ -115,7 +124,7 @@ impl EngineRuntime {
         );
         deepseek_ultrafast_cuda::profile::init(cc, args.gpus.len());
         let rt = tokio::runtime::Runtime::new()?;
-        let peer_options = peer::Options::new(&args)?;
+        let peer_options = peer::Options::new(&args, mode)?;
         let tok = Arc::new(deepseek_ultrafast_engine::load_tokenizer(&args.ckpt)?);
         let vocab = deepseek_ultrafast_engine::vocab_size(&tok) as i32;
         let peer_options = peer_options.with_token_text(|| Arc::new(crate::token_text::token_text(&tok)));
@@ -189,6 +198,13 @@ impl EngineRuntime {
 
     pub fn args(&self) -> &EngineArgs {
         &self.args
+    }
+
+    /// Clears local snapshots and fences earlier publications. The caller must prevent new
+    /// submissions and wait for active jobs before resetting. Call outside a Tokio runtime.
+    pub fn reset_local_prefix_cache(&self) -> Result<()> {
+        let cache = self.peer.as_ref().context("engine runtime is stopped")?;
+        self.rt.block_on(cache.clear_local())
     }
 
     fn teardown(&mut self) -> Result<()> {

@@ -5,9 +5,19 @@ use crate::host_budget::{self, Settings, env};
 use crate::cache_identity;
 
 #[derive(Clone, Copy)]
-enum Mode {
+pub(crate) enum Mode {
     Peer,
     Local,
+}
+
+impl Mode {
+    pub(crate) fn from_env() -> Result<Self> {
+        match env("DSUF_KV_MODE")?.as_deref() {
+            None | Some("peer") => Ok(Self::Peer),
+            Some("local") => Ok(Self::Local),
+            Some(other) => anyhow::bail!("unknown DSUF_KV_MODE {other:?}; expected peer or local"),
+        }
+    }
 }
 
 pub struct Options {
@@ -22,15 +32,13 @@ fn decode_numerics() -> String {
 }
 
 impl Options {
-    pub fn new(engine: &crate::engine::EngineArgs) -> Result<Self> {
-        let (mode, bind, redis_url) = match env("DSUF_KV_MODE")?.as_deref() {
-            None | Some("peer") => (
-                Mode::Peer,
+    pub fn new(engine: &crate::engine::EngineArgs, mode: Mode) -> Result<Self> {
+        let (bind, redis_url) = match mode {
+            Mode::Peer => (
                 deepseek_ultrafast_kv_transfer::kv_address()?,
                 env("DSUF_REDIS_URL")?.unwrap_or_else(|| DEFAULT_REDIS_URL.into()),
             ),
-            Some("local") => (Mode::Local, std::net::SocketAddr::from(([0, 0, 0, 0], 0)), String::new()),
-            Some(other) => anyhow::bail!("unknown DSUF_KV_MODE {other:?}; expected peer or local"),
+            Mode::Local => (std::net::SocketAddr::from(([0, 0, 0, 0], 0)), String::new()),
         };
         let tg2 = deepseek_ultrafast_cuda::profile::sm103();
         let profile = format!(

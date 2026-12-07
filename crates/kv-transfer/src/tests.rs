@@ -340,6 +340,26 @@ async fn local_eviction_turns_candidates_into_misses_and_keeps_stale_publication
 }
 
 #[tokio::test]
+async fn local_reset_removes_hits_and_rejects_late_publications() {
+    let cache = local_cache();
+    let prompt = Prompt::text(&[1, 2, 3]);
+    let old = publish(&cache, "a", &[1, 2], 1).await;
+    let held = cache.lookup("a", prompt).await.unwrap();
+    assert!(held.is_local());
+
+    cache.clear_local().await.unwrap();
+    let miss = cache.revalidate("a", prompt, held).await.unwrap();
+    assert!(miss.snapshot.is_none());
+    assert_ne!(miss.revision.epoch, old.epoch);
+    assert!(cache.publish("a", old, snap(&[1, 2], 2)).await.is_err());
+    cache.publish("a", miss.revision, snap(&[1, 2], 3)).await.unwrap();
+    assert_eq!(cache.lookup("a", prompt).await.unwrap().snapshot.unwrap().data[0], 3);
+
+    cache.shutdown().await;
+    assert!(cache.clear_local().await.is_err());
+}
+
+#[tokio::test]
 async fn local_shutdown_clears_the_cache_and_rejects_further_use() {
     let cache = local_cache();
     let revision = publish(&cache, "a", &[1, 2], 1).await;
