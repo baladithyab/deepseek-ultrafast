@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=78.1.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ultrafast-vllm-adapter"
+version = "0.0.0"
+description = "Opt-in UltraFast native engine client for the pinned vLLM AsyncLLM"
+requires-python = ">=3.11"
+# vLLM (pinned, see PIN.json) and the ultrafast_native extension come from the
+# serving image; neither is a pip dependency of this package.
+dependencies = []
+
+[tool.setuptools]
+packages = ["ultrafast_vllm_adapter"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

@@ -1,0 +1,63 @@
+diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
+index 5ce033688a3ece19a003888134d9232dc12045a8..15e5aefdfb6f5f03e15ec7107db005e88da4f62c 100644
+--- a/vllm/v1/engine/async_llm.py
++++ b/vllm/v1/engine/async_llm.py
+@@ -191,15 +191,37 @@ class AsyncLLM(EngineClient):
+         # warmup only after engine-core fork (the why is in
+         # BaseRenderer.start_mm_warmup_in_background). The warmup is joined
+         # by reset_mm_cache / warmup / shutdown.
+-        self.engine_core = EngineCoreClient.make_async_mp_client(
+-            vllm_config=vllm_config,
+-            executor_class=executor_class,
+-            log_stats=self.log_stats,
+-            client_addresses=client_addresses,
+-            client_count=client_count,
+-            client_index=client_index,
+-            renderer=renderer,
+-        )
++        # Opt-in UltraFast native engine core (adapters/vllm); stock vLLM otherwise.
++        # Only "0" and "1" are valid, so a typo cannot silently serve stock vLLM.
++        ultrafast_native = os.environ.get("ULTRAFAST_NATIVE_ENGINE", "0")
++        if ultrafast_native not in ("0", "1"):
++            raise ValueError(
++                f"ULTRAFAST_NATIVE_ENGINE must be '0' or '1', got {ultrafast_native!r}"
++            )
++        self._ultrafast_check_request = None
++        if ultrafast_native == "1":
++            from ultrafast_vllm_adapter import create_engine_core_client
++
++            self.engine_core = create_engine_core_client(
++                vllm_config=vllm_config,
++                executor_class=executor_class,
++                log_stats=self.log_stats,
++                client_addresses=client_addresses,
++                client_count=client_count,
++                client_index=client_index,
++                renderer=renderer,
++            )
++            self._ultrafast_check_request = self.engine_core.check_request
++        else:
++            self.engine_core = EngineCoreClient.make_async_mp_client(
++                vllm_config=vllm_config,
++                executor_class=executor_class,
++                log_stats=self.log_stats,
++                client_addresses=client_addresses,
++                client_count=client_count,
++                client_index=client_index,
++                renderer=renderer,
++            )
+ 
+         # Loggers.
+         self.logger_manager: StatLoggerManager | None = None
+@@ -532,6 +554,11 @@ class AsyncLLM(EngineClient):
+         if reasoning_parser_kwargs is not None:
+             request.reasoning_parser_kwargs = reasoning_parser_kwargs
+ 
++        # UltraFast native engine: reject unsupported controls (n > 1 is expanded
++        # below) before the request is registered anywhere.
++        if self._ultrafast_check_request is not None:
++            self._ultrafast_check_request(request)
++
+         self.input_processor.assign_request_id(request)
+ 
+         # We start the output_handler on the first call to add_request() so

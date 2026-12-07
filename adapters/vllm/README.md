@@ -1,0 +1,96 @@
+# UltraFast engine client for vLLM `AsyncLLM`
+
+An opt-in `EngineCoreClient` that serves vLLM's `AsyncLLM` from the in-process UltraFast native engine (the `ultrafast_native` extension) instead of vLLM's engine-core process. Contract and rationale: [`docs/BIS-VLLM-ADAPTER.md`](../../docs/BIS-VLLM-ADAPTER.md) (M1 seam, section 3 startup, 4 stream mapping, 5 lifecycle, 6 controls).
+
+**Status: nothing here has run on a GPU or against the Rust engine.** The tests use the real vLLM at the pinned commit (its types, `AsyncLLM`, `InputProcessor`, `OutputProcessor`, detokenizer, stat-logger plumbing) with a pure-Python test double of the extension. They show the adapter's shape, ordering, failure and shutdown behavior; they say nothing about the engine or about GPU conformance.
+
+## What is in the directory
+
+| Path | Purpose |
+|---|---|
+| `patches/0001-async-llm-ultrafast-engine-core.patch` | The only change to vLLM: one file, two hunks. |
+| `PIN.json` | vLLM commit, target file, and the pristine and patched content hashes. |
+| `tools/vllm_patch.py` | `status` / `check` / `apply` / `revert`; standard library only. |
+| `ultrafast_vllm_adapter/` | The client, loaded lazily by the patch. |
+| `tests/`, `tools/test_env.sh` | Tests and a recipe for a GPU-less environment that imports the pinned vLLM. |
+
+## The patch and the switch
+
+Pinned to vLLM `9c1d45c21836370104d4eb51d3b46eda20719c47`, file `vllm/v1/engine/async_llm.py` (git blob `5ce033688a3ece19a003888134d9232dc12045a8`, sha256 in `PIN.json`).
+
+```sh
+python adapters/vllm/tools/vllm_patch.py check  --vllm-dir <dir holding vllm/>   # exit 0 only if it applies
+python adapters/vllm/tools/vllm_patch.py apply  --vllm-dir <dir holding vllm/>
+python adapters/vllm/tools/vllm_patch.py revert --vllm-dir <dir holding vllm/>
+```
+
+`apply` refuses any file that is not byte-identical to the pristine pin (no fuzz, no offsets), refuses a git checkout whose `HEAD` is not the pinned commit, writes atomically, and verifies the result against the recorded patched hash. Applying twice is a no-op; `revert` restores the pristine bytes and refuses a locally edited file.
+
+What the patch does:
+
+1. In `AsyncLLM.__init__` it reads `ULTRAFAST_NATIVE_ENGINE`. `0` (default) runs the stock `EngineCoreClient.make_async_mp_client(...)` call, unchanged apart from indentation (`git diff -w` shows only additions). `1` imports `ultrafast_vllm_adapter` and builds the shim client with the same arguments. Any other value raises, so a typo cannot silently serve stock vLLM.
+2. In `AsyncLLM.add_request`, after the request is processed and **before** it is registered anywhere, it calls the shim's `check_request`. This is the only point where `n > 1` is still visible: vLLM expands it into child requests above the client. In stock mode the hook is `None`.
+
+The adapter is never imported in stock mode. If the switch is on and the extension is missing or fails to start, construction raises; there is no fallback.
+
+## Startup
+
+`create_engine_core_client` validates before touching a GPU and lists every violation:
+
+| Setting | Required |
+|---|---|
+| `tensor_parallel_size` | equals the GPU count (`ULTRAFAST_GPUS`, default `0..tp-1`) |
+| `pipeline`, `prefill/decode context`, `data` parallel sizes | 1 |
+| expert parallel, EPLB, elastic EP, fault tolerance, DBO, external/hybrid DP LB | off |
+| `max_num_seqs` | 1 (the engine runs one request at a time; later requests queue natively) |
+| `enable_prefix_caching` | explicitly `false` |
+| speculative, LoRA, KV transfer, EC transfer, watermark, diffusion configs; KV events | unset / off |
+| `client_addresses`, `client_count != 1` | not supported |
+
+Engine arguments: `checkpoint` = `ULTRAFAST_CHECKPOINT` or `model_config.model` (must be a local directory), `max_seq = max_model_len + 64` (the engine's speculative headroom, `4 * MAX_M`), `chunk = max_num_batched_tokens`. The call is `ultrafast_native.Engine(checkpoint, gpus, max_seq, chunk)`, synchronous, and it must report `is_running()` before the client is returned. vLLM's executor class is resolved by `AsyncLLM` but never instantiated: no vLLM worker process starts.
+
+Unknown stays unknown: `cache_config.num_gpu_blocks`, `kv_cache_size_tokens` and `block_size` are left as vLLM set them, and the client emits **no** `SchedulerStats`. `engine_ranks_managed` is `[0]` so vLLM's stat-logger manager (created whenever `disable_log_stats=False` or custom `stat_loggers` are passed) works and receives real `IterationStats` with `scheduler_stats=None`. The engine reports no admission or scheduling time, so vLLM's per-request queue and prefill timing metrics are not meaningful; the client logs a warning at startup when stat logging is on. Set `max_num_queued_reqs` (the client warns when it is unset) and `max_num_queued_tokens`: the native queue has no bound.
+
+Other knobs: `ULTRAFAST_MAX_PENDING_TOKENS` (default 4096), see backpressure below.
+
+## Requests
+
+Each request becomes `Engine.submit(request_id, token_ids, max_tokens, seed, stop_token_ids)` with the exact prompt token IDs and vLLM's randomized internal request ID. `max_tokens` is clamped to the context room (`max_model_len - prompt`) and nothing else; the engine applies its own output cap and finishes `length`. The seed is unsigned 64-bit: a signed seed wraps, an unset seed is drawn (vLLM maps `-1` to unset). `stop_token_ids` is the model EOS first, then the request's other stop tokens, sorted. The EOS is the one vLLM resolved from the tokenizer; that it equals the engine's own EOS is **not verified**.
+
+Rejected before native submission with `VLLMValidationError` (it names the parameter): `n != 1`, `temperature != 1`, `top_p != 1`, `top_k`, `min_p`, penalties, `logit_bias`, `allowed_token_ids`, `bad_words`, stop strings, `ignore_eos`, `min_tokens`, all logprobs forms, structured outputs, `thinking_token_budget`, repetition detection, trace replay, watermarking, any `extra_args` (this carries `kv_transfer_params`), non-zero `priority`, `data_parallel_rank != 0`, LoRA, multimodal, prompt embeds, pooling, streaming-input prompts, `kv_hints`, an empty prompt or one with no output room, and a duplicate in-flight request ID. Accepted and ignored: `session_id`, `cache_salt` (stage 1 has no cross-request reuse, so a salt cannot leak anything; revisit when reuse is enabled), `trace_headers`.
+
+## Streams to outputs
+
+One task per request reads its native stream. Each native event becomes at most one `EngineCoreOutput`, and every token is delivered exactly once.
+
+* `started` is never sent alone: its prompt and cached token counts ride on the first output as `PrefillStats`, the only place vLLM reads them.
+* A `tokens` batch ending in a stop token is held for the `done` that follows, then merged into the finishing output. That matches stock vLLM, which excludes a stop-terminated final token's text but keeps its ID and count. If the engine does not finish, the held batch goes out with the next tokens.
+* `done` maps `stop`/`length`/`cancelled` to `STOP`/`LENGTH`/`ABORT`; a custom stop token is reported as `stop_reason`, the EOS is not. `done.completion_tokens` must equal the tokens streamed, `started.prompt_tokens` must equal the prompt, no event may follow `done`, and no non-`cancelled` finish may precede `started`; a violation fails that request.
+
+## Failures, cancellation, backpressure, shutdown
+
+* **Fatal rank error:** the native runtime exits the whole process. Python cannot observe it; no `EngineDeadError` runs on that path. This is distinct from everything below.
+* **Early errors:** a failing `Engine(...)` or bad topology raises from construction; `submit` raising `ValueError` becomes `VLLMValidationError`, other `RuntimeError`s `GenerationError` (or `EngineDeadError` if the runtime stopped).
+* **Dropped or broken stream, engine still running:** that request ends with `FinishReason.ERROR` (`GenerationError` to its caller); the native job is cancelled; other requests continue. Same for a contract violation or a bug in the stream task, so no request is left hanging.
+* **Runtime no longer running:** `resources.engine_dead` is read live from `Engine.is_running()`; a stream ending while it is false marks the engine dead, remaining stream tasks stop, and `get_output_async` raises `EngineDeadError` after delivering what already arrived. `AsyncLLM` then fails every request.
+* **Abort** (`abort_requests_async`): `Engine.cancel(id)`, drop undelivered output, keep draining the stream until its `done` so the request stays counted until the engine is free. Unknown or finished IDs are ignored.
+* **Backpressure:** unread output is kept as one coalesced delta per request. At `ULTRAFAST_MAX_PENDING_TOKENS` undelivered tokens a request's stream is no longer read until the consumer drains it, leaving the rest in the native channel.
+* **`reset_prefix_cache`:** `False` while any request is in flight (without calling native) or if native is busy; `True` only after `Engine.reset_prefix_cache()` cleared the store; `reset_running_requests=True` raises. `reset_mm_cache`/`reset_encoder_cache` are no-ops (text only).
+* **`shutdown(timeout)`:** closes admission, cancels in-flight jobs, ends their streams with `abort`, and calls `Engine.close()` in a helper thread (the join does not run on the event loop). `timeout` bounds the wait; a close still running after it is logged and left to finish. Idempotent; callable from any thread. `AsyncLLM.shutdown()` cancels its output handler right after, so, as with stock vLLM, callers still iterating `generate()` must be cancelled by their owner.
+* Unsupported optional features (pause, sleep, checkpoint, LoRA, profiling, weights, `collective_rpc`, fault tolerance, elastic EP) raise `UltraFastUnsupportedError`; none returns success.
+
+Per request, the client logs `UltraFast request <id> finished: finish=… prompt_tokens=… cached_tokens=… completion_tokens=…` with the internal request ID passed to native, for linking to the engine's own log line.
+
+## Running the tests
+
+```sh
+adapters/vllm/tools/test_env.sh [ENV_DIR]     # partial clone of the pinned vLLM + venv
+cd adapters/vllm
+PYTHONPATH=<ENV_DIR>/vllm-src ULTRAFAST_VLLM_SRC=<ENV_DIR>/vllm-src <ENV_DIR>/venv/bin/python -m pytest tests -q
+```
+
+`VLLM_TARGET_DEVICE=cpu` is set by `tests/conftest.py` so vLLM builds a CPU platform. Without importable vLLM, the vLLM tests skip and the patch-tool tests still run. `tests/test_async_llm_seam.py` loads the patched file (built from the installed file's exact bytes) as a separate module, builds a real `VllmConfig` and renderer from a throwaway tokenizer, and drives `AsyncLLM.generate` over the double.
+
+## Not verified here
+
+GPU or Rust-engine behavior; the real PyO3 extension (the test double follows the frozen interface, not the build); the BIS driver's use of `stat_loggers` and health; that vLLM's EOS equals the engine's; multimodal checkpoints (only per-request rejection, no startup check); a Linux run of `test_env.sh`; behavior of the sync `LLMEngine` path (not patched).

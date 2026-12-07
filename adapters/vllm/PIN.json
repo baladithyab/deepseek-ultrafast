@@ -1,0 +1,13 @@
+{
+  "vllm_commit": "9c1d45c21836370104d4eb51d3b46eda20719c47",
+  "target": "vllm/v1/engine/async_llm.py",
+  "patch": "patches/0001-async-llm-ultrafast-engine-core.patch",
+  "pristine": {
+    "git_blob_sha1": "5ce033688a3ece19a003888134d9232dc12045a8",
+    "sha256": "2a869239461a650c2d2604e6b7aa8d80fc7359317f08dc35869a06c9346844de"
+  },
+  "patched": {
+    "git_blob_sha1": "15e5aefdfb6f5f03e15ec7107db005e88da4f62c",
+    "sha256": "ac99119f9a0ecdf68037a02452ce9ad460d728bdb013642e2a3b3a8544e846ec"
+  }
+}
