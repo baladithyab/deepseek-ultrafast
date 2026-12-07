@@ -47,7 +47,10 @@ impl Job {
         self.images.as_ref().map_or(&[], |v| &v.spans)
     }
     pub fn done(&self, finish: Finish, completion_tokens: usize) {
-        self.trace.engine_finished(match finish { Finish::Stop => "stop", Finish::Length => "length", Finish::Cancelled => "cancelled" });
+        self.trace.engine_finished(
+            match finish { Finish::Stop => "stop", Finish::Length => "length", Finish::Cancelled => "cancelled" },
+            completion_tokens,
+        );
         let _ = self.events.send(Event::Done {
             finish,
             completion_tokens,

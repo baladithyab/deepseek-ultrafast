@@ -18,6 +18,7 @@ pub struct Trace(Arc<Inner>);
 struct Inner {
     start: Instant,
     endpoint: &'static str,
+    request_id: Option<Arc<str>>,
     session: OnceLock<(Arc<str>, &'static str)>,
     state: Mutex<State>,
 }
@@ -63,24 +64,30 @@ pub struct Decode {
 }
 impl Default for Trace {
     fn default() -> Self {
-        Self::new(Instant::now(), "fixture", Ticket::default())
+        Self::new(Instant::now(), "fixture", None)
     }
 }
 impl Trace {
     fn new(
         start: Instant,
         endpoint: &'static str,
-        ticket: Ticket,
+        request_id: Option<Arc<str>>,
     ) -> Self {
         Self(Arc::new(Inner {
             start,
             endpoint,
+            request_id,
             session: OnceLock::new(),
             state: Mutex::new(State {
-                ticket: Some(ticket),
+                ticket: Some(Ticket::default()),
                 ..State::default()
             }),
         }))
+    }
+
+    /// Labels a native token request without taking over the host's logging or stdio.
+    pub fn native(request_id: &str) -> Self {
+        Self::new(Instant::now(), "native", Some(Arc::from(request_id)))
     }
     pub fn elapsed(&self) -> Duration {
         self.0.start.elapsed()
@@ -111,8 +118,11 @@ impl Trace {
     pub fn admitted(&self) {
         self.0.state.lock().unwrap().admission = Some(self.elapsed());
     }
-    pub fn prefilled(&self, cached: usize) {
+    pub fn prefilled(&self, input: usize, cached: usize) {
         let mut s = self.0.state.lock().unwrap();
+        if self.0.request_id.is_some() {
+            s.input = Some(input);
+        }
         s.cached = Some(cached);
         s.prefill_end = Some(self.elapsed());
     }
@@ -124,8 +134,12 @@ impl Trace {
     pub fn decoded(&self, stats: Decode) {
         self.0.state.lock().unwrap().decode = Some(stats);
     }
-    pub fn engine_finished(&self, reason: &'static str) {
-        self.0.state.lock().unwrap().engine_reason = Some(reason);
+    pub fn engine_finished(&self, reason: &'static str, tokens: usize) {
+        let mut state = self.0.state.lock().unwrap();
+        state.engine_reason = Some(reason);
+        if self.0.request_id.is_some() {
+            state.output.tokens = tokens;
+        }
     }
     pub fn output(&self, output: Output) {
         self.0.state.lock().unwrap().output = output;
@@ -197,6 +211,7 @@ impl Inner {
         );
         RequestEnd {
             endpoint: self.endpoint,
+            request_id: self.request_id.clone(),
             session_id: self.session.get().map(|(id, _)| id.clone()),
             session_origin: self.session.get().map(|(_, origin)| *origin),
             input_tokens: state.input,
@@ -235,7 +250,9 @@ impl Drop for Inner {
         let mut state = std::mem::take(self.state.get_mut().unwrap_or_else(|e| e.into_inner()));
         let ticket = state.ticket.take();
         let report = self.report(&state);
-        if let Some(ticket) = ticket {
+        if self.request_id.is_some() {
+            deepseek_ultrafast_logging::emit_native_request_end(report);
+        } else if let Some(ticket) = ticket {
             ticket.finish(report);
         }
     }
@@ -305,7 +322,7 @@ pub async fn middleware(mut request: Request, next: Next) -> Response {
         _ => "unmatched",
     };
     let start = Instant::now();
-    let trace = Trace::new(start, endpoint, Ticket::default());
+    let trace = Trace::new(start, endpoint, None);
     let mut guard = Pending(Some(trace.clone()));
     if let Ok(Some(id)) = crate::api::session_id(request.headers()) {
         trace.session(&id, "explicit");

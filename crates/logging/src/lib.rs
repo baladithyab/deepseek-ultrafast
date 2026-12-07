@@ -14,6 +14,8 @@ static ERRORS: OnceLock<Mutex<File>> = OnceLock::new();
 #[derive(Debug, Serialize)]
 pub struct RequestEnd {
     pub endpoint: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<Arc<str>>,
     pub session_id: Option<Arc<str>>,
     pub session_origin: Option<&'static str>,
     pub input_tokens: Option<usize>,
@@ -187,6 +189,15 @@ pub fn emit(event: Event) {
         {
             write_line(&line, &mut Vec::with_capacity(1024));
         }
+    }
+}
+
+pub fn emit_native_request_end(request: RequestEnd) {
+    let event = Event::RequestEnd(request);
+    if serving() {
+        emit(event);
+    } else if let Ok(line) = serde_json::to_string(&Line::new(event)) {
+        eprintln!("{line}");
     }
 }
 

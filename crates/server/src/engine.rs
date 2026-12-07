@@ -350,7 +350,7 @@ impl<'a> Worker<'a> {
         self.rk.stage_images(job.images.as_ref().map_or(&[], |v| &v.items), toks, common)?;
         self.rk.set_sampling(job.seed)?;
         let tok = prefill_from(&mut self.rk, self.chunk, toks, common)?;
-        if rank0 { job.trace.prefilled(common); }
+        if rank0 { job.trace.prefilled(toks.len(), common); }
         self.publish(job, toks, revision.clone(), Capture::Prefill)?;
         self.shared.barrier.wait();
 
