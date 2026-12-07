@@ -45,6 +45,22 @@ pub struct Config {
     pub timeout: Duration,
     pub token_text: Option<Arc<TokenText>>,
 }
+impl Config {
+    /// Checks shared by every backend: the profile and the cache budgets.
+    /// Network fields (`redis_url`, `directory_prefix`, `bind`, `rdma_bytes`, `timeout`) are
+    /// validated only by [`PeerCache::start`].
+    fn validate_cache(&self) -> Result<()> {
+        ensure!(!self.fingerprint.is_empty(), "KV profile required");
+        ensure!(
+            self.max_bytes > 0
+                && self.max_snapshot_bytes > 0
+                && self.max_snapshot_bytes <= self.max_bytes
+                && self.max_seq > 0,
+            "invalid KV limits"
+        );
+        Ok(())
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Fetch {
@@ -77,7 +93,7 @@ struct Offer {
 }
 struct Stored {
     snapshot: Arc<Snapshot>,
-    staged: Arc<Staged>,
+    staged: Option<Arc<Staged>>,
 }
 struct Entry {
     stored: Arc<Stored>,
@@ -218,6 +234,7 @@ impl State {
                     let Some(stored) = &e.checkpoint else { return Reply::Miss };
                     stored
                 } else { &e.stored };
+                let Some(staged) = &stored.staged else { return Reply::Miss };
                 let leased = self
                     .leases
                     .values()
@@ -233,7 +250,7 @@ impl State {
                 e.last_used = Instant::now();
                 let lease = Uuid::new_v4();
                 let manifest = Box::new(stored.snapshot.manifest.clone());
-                let handle = stored.staged.handle;
+                let handle = staged.handle;
                 self.leases.insert(
                     lease,
                     Lease {
@@ -286,15 +303,107 @@ fn report_prefix_miss(key: &str, manifest: &Manifest, prompt: Prompt) {
               prompt.tokens.len(), manifest.tokens.len(), prompt.images.len(), manifest.images.len(), manifest.tail_start);
 }
 
-pub struct PeerCache {
-    config: Config,
+/// Networked backend: Redis ownership directory plus the Velo/RDMA data plane.
+struct Peer {
     plane: DataPlane,
     dir: directory::Directory,
     scope: String,
-    state: Arc<Mutex<State>>,
     fetch_slot: Semaphore,
     closing: Arc<AtomicBool>,
     tasks: Vec<JoinHandle<()>>,
+}
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.closing.store(true, Ordering::Release);
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+/// Upper bound on remembered session records of the local ledger.
+const MAX_RECORDS: usize = 8 * MAX_ENTRIES;
+struct Record {
+    sequence: u64,
+    touched: u64,
+}
+/// Process-local ownership ledger standing in for the Redis directory: one monotonic
+/// sequence per session so a publication that observed an older revision is rejected,
+/// also after its snapshot was evicted. Bounded; records of resident entries are never
+/// dropped, any other record is dropped least-recently-touched first, which fences the
+/// in-flight publication that observed it (the same effect as Redis record expiry).
+struct Ledger {
+    epoch: Uuid,
+    next: u64,
+    clock: u64,
+    capacity: usize,
+    records: HashMap<String, Record>,
+}
+impl Ledger {
+    fn new(capacity: usize) -> Self {
+        Self { epoch: Uuid::new_v4(), next: 0, clock: 0, capacity, records: HashMap::new() }
+    }
+    fn revision(&self, sequence: u64) -> Revision {
+        Revision { epoch: self.epoch, sequence }
+    }
+    fn lookup(&mut self, key: &str, resident: &HashMap<String, Entry>) -> Revision {
+        self.clock += 1;
+        if let Some(record) = self.records.get_mut(key) {
+            record.touched = self.clock;
+            let sequence = record.sequence;
+            return self.revision(sequence);
+        }
+        if self.records.len() >= self.capacity
+            && let Some(victim) = self.records.iter()
+                .filter(|(k, _)| !resident.contains_key(*k))
+                .min_by_key(|(_, r)| r.touched)
+                .map(|(k, _)| k.clone())
+        {
+            self.records.remove(&victim);
+        }
+        self.next += 1;
+        self.records.insert(key.into(), Record { sequence: self.next, touched: self.clock });
+        self.revision(self.next)
+    }
+    fn claim(&mut self, key: &str, expected: Revision) -> Result<Revision> {
+        ensure!(expected.epoch == self.epoch, "KV directory: epoch changed");
+        let record = self.records.get_mut(key).filter(|r| r.sequence == expected.sequence)
+            .ok_or_else(|| anyhow::anyhow!("KV directory: ownership changed, expired or restarted"))?;
+        self.next += 1;
+        self.clock += 1;
+        record.sequence = self.next;
+        record.touched = self.clock;
+        Ok(self.revision(self.next))
+    }
+}
+/// Local backend: resident snapshots only; no Redis, listener, RDMA or Velo.
+struct Local {
+    /// Always taken while holding `PeerCache::state`, never across an await.
+    ledger: std::sync::Mutex<Ledger>,
+}
+impl Local {
+    fn ledger(&self) -> std::sync::MutexGuard<'_, Ledger> {
+        self.ledger.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+enum Backend {
+    Peer(Peer),
+    Local(Local),
+}
+impl Backend {
+    fn closed(&self) -> &'static str {
+        match self {
+            Self::Peer(_) => "KV ownership subscriber/directory unavailable",
+            Self::Local(_) => "KV local cache is shut down",
+        }
+    }
+}
+
+pub struct PeerCache {
+    config: Config,
+    state: Arc<Mutex<State>>,
+    backend: Backend,
 }
 async fn subscribe(client: &redis::Client, channel: &str) -> Result<impl futures::Stream<Item = redis::Msg> + use<>> {
     let mut pubsub = client.get_async_pubsub().await?;
@@ -302,18 +411,29 @@ async fn subscribe(client: &redis::Client, channel: &str) -> Result<impl futures
     Ok(pubsub.into_on_message())
 }
 impl PeerCache {
+    /// Starts a cache for this process only: the snapshots live in host memory under the
+    /// same budgets, validation, LRU eviction and monotonic publication rules as
+    /// [`PeerCache::start`], but nothing is networked. It performs no I/O and needs no
+    /// async runtime. `redis_url`, `directory_prefix`, `bind`, `rdma_bytes` and `timeout`
+    /// are ignored; candidates are always local and never need onboarding.
+    pub fn start_local(config: Config) -> Result<Self> {
+        config.validate_cache()?;
+        let ledger = Ledger::new(MAX_RECORDS);
+        let state = Arc::new(Mutex::new(State {
+            watching: true,
+            epoch: Some(ledger.epoch),
+            ..Default::default()
+        }));
+        Ok(Self {
+            config,
+            state,
+            backend: Backend::Local(Local { ledger: std::sync::Mutex::new(ledger) }),
+        })
+    }
     pub async fn start(config: Config) -> Result<Self> {
+        config.validate_cache()?;
         ensure!(
-            !config.fingerprint.is_empty(),
-            "KV profile required"
-        );
-        ensure!(
-            config.max_bytes > 0
-                && config.max_snapshot_bytes > 0
-                && config.max_snapshot_bytes <= config.max_bytes
-                && config.rdma_bytes > 0
-                && config.max_seq > 0
-                && !config.timeout.is_zero(),
+            config.rdma_bytes > 0 && !config.timeout.is_zero(),
             "invalid KV limits"
         );
         ensure!(
@@ -455,13 +575,15 @@ impl PeerCache {
         });
         Ok(Self {
             config,
-            plane,
-            dir,
-            scope,
             state,
-            fetch_slot: Semaphore::new(1),
-            closing,
-            tasks: vec![watch, reconcile],
+            backend: Backend::Peer(Peer {
+                plane,
+                dir,
+                scope,
+                fetch_slot: Semaphore::new(1),
+                closing,
+                tasks: vec![watch, reconcile],
+            }),
         })
     }
     pub fn fingerprint(&self) -> &str {
@@ -474,8 +596,8 @@ impl PeerCache {
     pub fn max_bytes(&self) -> usize {
         self.config.max_snapshot_bytes
     }
-    async fn owner(&self, key: &str) -> Result<directory::Owner> {
-        let owner = self.dir.lookup(&self.scope, key).await?;
+    async fn owner(&self, net: &Peer, key: &str) -> Result<directory::Owner> {
+        let owner = net.dir.lookup(&net.scope, key).await?;
         let mut state = self.state.lock().await;
         state.epoch(owner.revision.epoch);
         Ok(owner)
@@ -483,8 +605,12 @@ impl PeerCache {
     pub async fn revalidate(&self, session: &str, prompt: Prompt<'_>, candidate: Candidate) -> Result<Candidate> {
         let key = digest(session.as_bytes());
         ensure!(candidate.key == key, "queued KV candidate belongs to another session");
-        let owner = self.owner(&key).await?;
-        if owner.peer.as_ref().is_some_and(|p| p.instance_id() == self.plane.velo.instance_id()) {
+        let net = match &self.backend {
+            Backend::Local(local) => return self.lookup_resident(local, key, prompt).await,
+            Backend::Peer(net) => net,
+        };
+        let owner = self.owner(net, &key).await?;
+        if owner.peer.as_ref().is_some_and(|p| p.instance_id() == net.plane.velo.instance_id()) {
             return Ok(self.local_candidate(key, owner.revision, prompt).await);
         } else if !candidate.local && owner.peer.is_some() && owner.revision == candidate.revision {
             return Ok(candidate);
@@ -496,13 +622,23 @@ impl PeerCache {
     }
 
     async fn local_candidate(&self, key: String, revision: Revision, prompt: Prompt<'_>) -> Candidate {
+        let mut state = self.state.lock().await;
+        self.resident(&mut state, key, revision, prompt)
+    }
+    /// Local-backend lookup: the ledger supplies the revision, resident entries the snapshot.
+    async fn lookup_resident(&self, local: &Local, key: String, prompt: Prompt<'_>) -> Result<Candidate> {
+        let mut state = self.state.lock().await;
+        ensure!(state.watching, "{}", self.backend.closed());
+        let revision = local.ledger().lookup(&key, &state.entries);
+        Ok(self.resident(&mut state, key, revision, prompt))
+    }
+    fn resident(&self, state: &mut State, key: String, revision: Revision, prompt: Prompt<'_>) -> Candidate {
         let mut candidate = Candidate {
             revision, snapshot: None, aligned: None, staged: None, local: true,
             key: key.clone(),
         };
         let tokens = prompt.tokens;
         if tokens.len() <= 1 { return candidate; }
-        let mut state = self.state.lock().await;
         state.clock += 1;
         let clock = state.clock;
         if let Some(e) = state.entries.get_mut(&key).filter(|e| {
@@ -515,7 +651,7 @@ impl PeerCache {
                 }
                 candidate.snapshot = Some(stored.snapshot.clone());
                 candidate.aligned = aligned;
-                candidate.staged = Some(stored.staged.clone());
+                candidate.staged = stored.staged.clone();
                 e.used = clock;
                 e.last_used = Instant::now();
             } else {
@@ -528,9 +664,15 @@ impl PeerCache {
     }
 
     pub async fn lookup(&self, session: &str, prompt: Prompt<'_>) -> Result<Candidate> {
-        let _slot = self.fetch_slot.acquire().await?;
         let key = digest(session.as_bytes());
-        let owner = self.owner(&key).await?;
+        match &self.backend {
+            Backend::Local(local) => self.lookup_resident(local, key, prompt).await,
+            Backend::Peer(net) => self.lookup_peer(net, key, prompt).await,
+        }
+    }
+    async fn lookup_peer(&self, net: &Peer, key: String, prompt: Prompt<'_>) -> Result<Candidate> {
+        let _slot = net.fetch_slot.acquire().await?;
+        let owner = self.owner(net, &key).await?;
         let tokens = prompt.tokens;
         let mut candidate = Candidate {
             revision: owner.revision,
@@ -545,7 +687,7 @@ impl PeerCache {
             deepseek_ultrafast_logging::diagnostic!("KV cache miss: key={key} reason=no_directory_owner prompt={}", tokens.len());
             return Ok(candidate);
         };
-        if peer.instance_id() == self.plane.velo.instance_id() {
+        if peer.instance_id() == net.plane.velo.instance_id() {
             return Ok(self.local_candidate(key, owner.revision, prompt).await);
         }
         {
@@ -555,7 +697,7 @@ impl PeerCache {
             drop(state);
             evictions.into_iter().for_each(deepseek_ultrafast_logging::emit);
         }
-        self.plane.register_peer(peer.clone()).inspect_err(|_| deepseek_ultrafast_logging::kv_failure("register_peer"))?;
+        net.plane.register_peer(peer.clone()).inspect_err(|_| deepseek_ultrafast_logging::kv_failure("register_peer"))?;
         let mut best: Option<Offer> = None;
         for checkpoint_request in [false, true] {
             let request = if checkpoint_request {
@@ -563,7 +705,7 @@ impl PeerCache {
             } else {
                 Fetch::Open { key: key.clone(), revision: candidate.revision }
             };
-            let reply = match self.rpc(&peer, request).await {
+            let reply = match self.rpc(net, &peer, request).await {
                 Ok(reply) => reply,
                 Err(e) => {
                     deepseek_ultrafast_logging::diagnostic!("KV donor unavailable before transfer: key={key} {e:#}");
@@ -575,8 +717,8 @@ impl PeerCache {
                 break;
             };
             if revision.epoch != candidate.revision.epoch || revision.sequence < candidate.revision.sequence {
-                let _ = self.rpc(&peer, Fetch::Close { lease }).await;
-                if let Some(offer) = best { let _ = self.rpc(&peer, Fetch::Close { lease: offer.lease }).await; }
+                let _ = self.rpc(net, &peer, Fetch::Close { lease }).await;
+                if let Some(offer) = best { let _ = self.rpc(net, &peer, Fetch::Close { lease: offer.lease }).await; }
                 return Err(RdmaRequired("donor returned a stale/different-epoch revision".into()).into());
             }
             candidate.revision = revision;
@@ -585,21 +727,21 @@ impl PeerCache {
                 Err(e) => { deepseek_ultrafast_logging::diagnostic!("KV incompatible candidate: key={key} {e:#}"); (0, None) }
             };
             if common > 0 && best.as_ref().is_none_or(|offer| common > offer.common) {
-                if let Some(offer) = best.take() { let _ = self.rpc(&peer, Fetch::Close { lease: offer.lease }).await; }
+                if let Some(offer) = best.take() { let _ = self.rpc(net, &peer, Fetch::Close { lease: offer.lease }).await; }
                 if checkpoint_request {
                     deepseek_ultrafast_logging::diagnostic!("KV input checkpoint reused: key={key} prefix={common} prompt={}", tokens.len());
                 }
                 best = Some(Offer { lease, revision, manifest, handle, common, aligned });
             } else {
                 if common == 0 && best.is_none() && !checkpoint { report_prefix_miss(&key, &manifest, prompt); }
-                let _ = self.rpc(&peer, Fetch::Close { lease }).await;
+                let _ = self.rpc(net, &peer, Fetch::Close { lease }).await;
             }
             let limit = checkpoint_tokens.unwrap_or(usize::MAX).min(tokens.len() - 1);
             if !checkpoint || best.as_ref().is_some_and(|offer| offer.common >= limit) { break; }
         }
         if let Some(Offer { lease, revision, manifest, handle, aligned, .. }) = best {
-            let result = self.receive(&key, &peer, *manifest, handle, aligned.as_ref().map_or(prompt, Aligned::prompt)).await;
-            let _ = self.rpc(&peer, Fetch::Close { lease }).await;
+            let result = self.receive(net, &key, &peer, *manifest, handle, aligned.as_ref().map_or(prompt, Aligned::prompt)).await;
+            let _ = self.rpc(net, &peer, Fetch::Close { lease }).await;
             candidate.revision = revision;
             if let Some((snapshot, staged)) = result? {
                 candidate.snapshot = Some(snapshot);
@@ -620,10 +762,10 @@ impl PeerCache {
         }
         (exact, None)
     }
-    async fn rpc(&self, peer: &PeerInfo, request: Fetch) -> Result<Reply> {
+    async fn rpc(&self, net: &Peer, peer: &PeerInfo, request: Fetch) -> Result<Reply> {
         tokio::time::timeout(
             self.config.timeout,
-            self.plane
+            net.plane
                 .velo
                 .typed_unary::<Reply>(HANDLER)?
                 .payload(request)?
@@ -636,6 +778,7 @@ impl PeerCache {
     }
     async fn receive(
         &self,
+        net: &Peer,
         key: &str,
         peer: &PeerInfo,
         manifest: Manifest,
@@ -660,7 +803,7 @@ impl PeerCache {
         );
         let data = tokio::time::timeout(
             self.config.timeout,
-            self.plane.receive(handle, manifest.bytes),
+            net.plane.receive(handle, manifest.bytes),
         )
         .await
         .map_err(|error| { deepseek_ultrafast_logging::kv_failure("get_timeout"); rdma::required(error) })?
@@ -673,20 +816,21 @@ impl PeerCache {
                 self.config.max_snapshot_bytes,
             )
             .map_err(rdma::required)?;
-        let staged = Some(self.plane.stage(&snapshot.data).await
+        let staged = Some(net.plane.stage(&snapshot.data).await
             .inspect_err(|_| deepseek_ultrafast_logging::kv_failure("registration"))?);
         Ok(Some((snapshot, staged)))
     }
     pub async fn onboard_named(&self, session: &str, candidate: &Candidate, session_id: Option<Arc<str>>) -> Result<Revision> {
+        ensure!(matches!(self.backend, Backend::Peer(_)), "a local KV cache has no donor to onboard from");
         let stored = Arc::new(Stored {
             snapshot: candidate
                 .snapshot
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("cannot onboard a miss"))?,
-            staged: candidate
+            staged: Some(candidate
                 .staged
                 .clone()
-                .ok_or_else(|| anyhow::anyhow!("candidate is not RDMA staged"))?,
+                .ok_or_else(|| anyhow::anyhow!("candidate is not RDMA staged"))?),
         });
         self.announce(session, candidate.revision, stored, None, session_id).await
     }
@@ -719,10 +863,21 @@ impl PeerCache {
             self.config.max_seq,
             self.config.max_snapshot_bytes,
         )?;
-        let staged = self.plane.stage(&snapshot.data).await
-            .inspect_err(|_| deepseek_ultrafast_logging::kv_failure("registration"))?;
+        let staged = match &self.backend {
+            Backend::Peer(net) => Some(net.plane.stage(&snapshot.data).await
+                .inspect_err(|_| deepseek_ultrafast_logging::kv_failure("registration"))?),
+            Backend::Local(_) => None,
+        };
         self.announce(session, revision, Arc::new(Stored { snapshot, staged }), Some(input_tokens), session_id)
             .await
+    }
+    async fn claim(&self, key: &str, expected: Revision) -> Result<Revision> {
+        match &self.backend {
+            Backend::Peer(net) => net.dir.claim(&net.scope, key, expected, &net.plane.velo.peer_info()).await
+                .map(|owner| owner.revision)
+                .inspect_err(directory::log_failure),
+            Backend::Local(local) => local.ledger().claim(key, expected),
+        }
     }
     async fn announce(
         &self,
@@ -734,10 +889,7 @@ impl PeerCache {
     ) -> Result<Revision> {
         let key = digest(session.as_bytes());
         let mut state = self.state.lock().await;
-        ensure!(
-            state.watching,
-            "KV ownership subscriber/directory unavailable"
-        );
+        ensure!(state.watching, "{}", self.backend.closed());
         ensure!(
             state.epoch == Some(revision.epoch),
             "local directory epoch advanced"
@@ -750,14 +902,13 @@ impl PeerCache {
                     && e.revision.sequence <= revision.sequence),
             "local ownership generation advanced"
         );
-        let result = self.dir.claim(&self.scope, &key, revision, &self.plane.velo.peer_info()).await;
-        let outcome = match result {
-            Ok(owner) => {
-                state.install_named(key, owner.revision, stored, self.config.max_bytes,
+        let outcome = match self.claim(&key, revision).await {
+            Ok(next) => {
+                state.install_named(key, next, stored, self.config.max_bytes,
                     input_tokens.map(|input| (revision, input)), session_id);
-                Ok(owner.revision)
+                Ok(next)
             }
-            result => {
+            Err(error) => {
                 if state
                     .entries
                     .get(&key)
@@ -765,34 +916,32 @@ impl PeerCache {
                 {
                     state.remove(&key, EvictionReason::OwnershipInvalidated);
                 }
-                result.map(|owner| owner.revision)
+                Err(error)
             }
         };
         let evictions = state.take_evictions();
         drop(state);
         evictions.into_iter().for_each(deepseek_ultrafast_logging::emit);
-        if let Err(error) = &outcome { directory::log_failure(error); }
         outcome
     }
     pub async fn shutdown(&self) {
-        self.closing.store(true, Ordering::Release);
-        for task in &self.tasks {
-            task.abort();
+        if let Backend::Peer(net) = &self.backend {
+            net.closing.store(true, Ordering::Release);
+            for task in &net.tasks {
+                task.abort();
+            }
         }
         {
             let mut state = self.state.lock().await;
             state.watching = false;
             state.entries.clear();
             state.leases.clear();
+            if let Backend::Local(local) = &self.backend {
+                local.ledger().records.clear();
+            }
         }
-        self.plane.shutdown().await;
-    }
-}
-impl Drop for PeerCache {
-    fn drop(&mut self) {
-        self.closing.store(true, Ordering::Release);
-        for task in &self.tasks {
-            task.abort();
+        if let Backend::Peer(net) = &self.backend {
+            net.plane.shutdown().await;
         }
     }
 }

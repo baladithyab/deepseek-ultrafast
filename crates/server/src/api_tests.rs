@@ -13,7 +13,7 @@ async fn raw_completions_preserve_explicit_token_ids_through_admission() {
         let app = Arc::new(App {
             tok,
             vocab,
-            jobs,
+            jobs: generation::JobSender::new(jobs),
             model: "fixture".into(),
             max_seq: 1024,
             eos: 0,

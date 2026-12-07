@@ -27,7 +27,7 @@ use tokio::sync::mpsc;
 pub struct App {
     pub tok: Arc<Tokenizer>,
     pub vocab: i32,
-    pub jobs: std::sync::mpsc::Sender<Job>,
+    pub jobs: generation::JobSender,
     pub model: String,
     pub max_seq: usize,
     pub eos: i32,

@@ -1,7 +1,28 @@
 use deepseek_ultrafast_model::limits::{MAX_M, OUT_CAP};
 use deepseek_ultrafast_kv_transfer::TokenMatch;
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{Arc, Mutex, atomic::AtomicBool, mpsc::Sender};
 use tokio::sync::mpsc::UnboundedSender;
+
+/// Shared admission handle. Closing it disconnects the queue even if a caller retains a clone.
+#[derive(Clone)]
+pub struct JobSender(Arc<Mutex<Option<Sender<Job>>>>);
+
+impl JobSender {
+    pub(crate) fn new(sender: Sender<Job>) -> Self {
+        Self(Arc::new(Mutex::new(Some(sender))))
+    }
+
+    pub fn send(&self, job: Job) -> Result<(), std::sync::mpsc::SendError<Job>> {
+        match self.0.lock().unwrap().as_ref() {
+            Some(sender) => sender.send(job),
+            None => Err(std::sync::mpsc::SendError(job)),
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        self.0.lock().unwrap().take();
+    }
+}
 
 #[derive(Clone)]
 pub struct Job {
@@ -64,6 +85,31 @@ pub fn max_new_limit(n: usize, max_seq: usize) -> usize {
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn closing_admission_drains_accepted_work_and_fences_retained_handles() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let sender = JobSender::new(sender);
+        let retained = sender.clone();
+        let (events, _) = tokio::sync::mpsc::unbounded_channel();
+        let job = Job {
+            trace: Default::default(),
+            session: "one".into(),
+            images: None,
+            tokens: Arc::new(vec![2, 3]),
+            token_match: TokenMatch::Exact,
+            max_new: 1,
+            seed: 0,
+            stop_ids: Arc::new(vec![0]),
+            cancel: Arc::default(),
+            events,
+        };
+        assert!(retained.send(job.clone()).is_ok());
+        sender.close();
+        assert!(retained.send(job).is_err());
+        assert_eq!(receiver.recv().unwrap().session, "one");
+        assert!(matches!(receiver.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+    }
     #[test]
     fn output_budget_reserves_speculative_headroom() {
         let context = 1048576;

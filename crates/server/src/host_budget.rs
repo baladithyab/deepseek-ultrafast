@@ -36,7 +36,7 @@ pub fn env(key: &str) -> Result<Option<String>> {
 impl Settings {
     pub const FRACTION: f64 = CACHE_FRACTION;
 
-    pub fn resolve(&self, available: u64, raw_image_max: usize) -> Result<Budget> {
+    pub fn resolve(&self, available: u64, raw_image_max: usize, peer: bool) -> Result<Budget> {
         ensure!(
             available > 0 && raw_image_max > 0,
             "no available host memory for offload"
@@ -48,21 +48,22 @@ impl Settings {
         let gross = ((available as f64 * Self::FRACTION).floor() as u64).min(available);
         let evaluate = |cache: u64| -> Option<(u64, u64, u64)> {
             let snapshot = cache.min(raw_image_max as u64);
-            let queued = deepseek_ultrafast_server::request_queue::MAX_PREPARED_REQUESTS as u64;
-            let lease_and_work =
-                (deepseek_ultrafast_kv_transfer::MAX_LEASES as u64 + queued + 2).checked_mul(snapshot)?;
-            let receive = snapshot
-                .max(2 * MIB)
-                .checked_next_power_of_two()?
-                .checked_mul(4)?;
+            let queued = crate::request_queue::MAX_PREPARED_REQUESTS as u64;
+            let leases = if peer { deepseek_ultrafast_kv_transfer::MAX_LEASES as u64 } else { 0 };
+            let lease_and_work = (leases + queued + 2).checked_mul(snapshot)?;
             let heap_slack = lease_and_work.checked_add(FIXED_SLACK)?;
-            let registered = cache.checked_add(lease_and_work)?.checked_add(receive)?;
+            let registered = if peer {
+                let receive = snapshot.max(2 * MIB).checked_next_power_of_two()?.checked_mul(4)?;
+                cache.checked_add(lease_and_work)?.checked_add(receive)?
+            } else {
+                0
+            };
             let total = cache.checked_add(heap_slack)?.checked_add(registered)?;
             (total <= gross)
                 .then_some((snapshot, registered, heap_slack))
         };
         let mut lo = 0;
-        let mut hi = gross / 2 / MIB + 1;
+        let mut hi = gross / (if peer { 2 } else { 1 }) / MIB + 1;
         while lo + 1 < hi {
             let mid = lo + (hi - lo) / 2;
             if evaluate(mid * MIB).is_some() {
@@ -73,7 +74,7 @@ impl Settings {
         }
         ensure!(
             lo > 0,
-            "host offload budget is too small after staging/lease reserves"
+            "host offload budget is too small after snapshot reserves"
         );
         let cache = lo * MIB;
         let (snapshot, registered, heap_slack) =
@@ -243,4 +244,23 @@ fn measure(
         "no available memory after CUDA warmup"
     );
     Ok(measured)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_mode_budgets_for_snapshots_without_peer_registration() {
+        let available = 512 * MIB;
+        let raw_snapshot = 4 * MIB as usize;
+        let local = Settings.resolve(available, raw_snapshot, false).unwrap();
+        let peer = Settings.resolve(available, raw_snapshot, true).unwrap();
+
+        assert_eq!(local.registered, 0);
+        assert!(local.cache > peer.cache);
+        assert!(local.snapshot <= raw_snapshot);
+        assert!(local.cache as u64 + local.heap_slack <= local.gross);
+        assert!(peer.cache as u64 + peer.heap_slack + peer.registered <= peer.gross);
+    }
 }

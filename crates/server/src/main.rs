@@ -1,11 +1,8 @@
-use deepseek_ultrafast_server::{api, chat};
-mod engine;
-mod host_budget;
-mod peer;
-mod publisher;
+use deepseek_ultrafast_server::api;
+use deepseek_ultrafast_server::readiness::Readiness;
+use deepseek_ultrafast_server::runtime::{EngineArgs, EngineRuntime, silence_native_logging};
 
 use anyhow::{Context, Result};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 const USAGE: &str = "serve [--ckpt DIR] [--gpus 0,1,..] [--max-seq N] [--chunk N] [--host H] [--port P] [--model-name NAME]";
@@ -22,12 +19,7 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run() -> Result<()> {
-    let mut ea = engine::EngineArgs {
-        ckpt: PathBuf::from("/models"),
-        gpus: (0..8).collect(),
-        max_seq: 1048576,
-        chunk: 8192,
-    };
+    let mut ea = EngineArgs::default();
     let (mut host, mut port, mut model) = ("0.0.0.0".to_string(), 8000u16, "deepseek-v4.1-flash".to_string());
     let v: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -50,55 +42,43 @@ fn run() -> Result<()> {
         i += 2;
     }
     anyhow::ensure!(!ea.gpus.is_empty() && ea.gpus.iter().enumerate().all(|(i, gpu)| !ea.gpus[..i].contains(gpu)), "--gpus must name distinct GPUs");
-    deepseek_ultrafast_model::st::require_checkpoint(&ea.ckpt)?;
-    deepseek_ultrafast_cuda::init()?;
-    deepseek_ultrafast_cuda::profile::init(deepseek_ultrafast_cuda::device_cc(ea.gpus[0] as i32)?, ea.gpus.len());
-    unsafe {
-        std::env::set_var("CUDNN_LOGLEVEL_DBG", "0");
-        std::env::set_var("OPENCV_LOG_LEVEL", "SILENT");
-    }
+    // Process-wide setup is the host's job, not the runtime's: the library neither mutates the environment nor
+    // initialises logging (which redirects stdout and stderr to /dev/null).
+    // SAFETY: no other thread exists yet.
+    unsafe { silence_native_logging() };
     let _logging = deepseek_ultrafast_logging::init()?;
-    let rt = tokio::runtime::Runtime::new()?;
-    let peer_options = peer::Options::new(&ea)?;
-    let tok = Arc::new(deepseek_ultrafast_engine::load_tokenizer(&ea.ckpt)?);
-    let vocab = deepseek_ultrafast_engine::vocab_size(&tok) as i32;
-    deepseek_ultrafast_server::token_cache::register(tok.clone());
-    let peer_options = peer_options.with_token_text(Arc::new(deepseek_ultrafast_server::token_text::token_text(&tok)));
-    let eos = tok.token_to_id(chat::EOS).context("tokenizer has no end-of-sentence token")? as i32;
-    let max_seq = ea.max_seq;
+    let runtime = EngineRuntime::start(ea)?;
+    deepseek_ultrafast_server::token_cache::register(runtime.tokenizer().clone());
 
-    let (tx, rx) = std::sync::mpsc::channel();
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-    let runtime = rt.handle().clone();
-    let eng = std::thread::spawn(move || engine::run(ea, rx, ready_tx, peer_options, runtime));
-    let peer = match ready_rx.recv() {
-        Ok(peer) => peer,
-        Err(_) => return eng.join().map_err(|_| anyhow::anyhow!("engine thread panicked"))?,
-    };
+    let served = runtime.handle().block_on(serve(&runtime, host, port, model));
+    // Engine and KV peer shut down after the HTTP side has stopped, as before; an HTTP error is reported first.
+    let stopped = runtime.shutdown();
+    served?;
+    stopped
+}
 
-    let app = Arc::new(api::App { tok, vocab, jobs: tx, model, max_seq, eos });
-    rt.block_on(async move {
-        let ready = deepseek_ultrafast_server::readiness::Readiness::default();
-        let result: Result<()> = async {
-            let addr = format!("{host}:{port}");
-            let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("bind {addr}"))?;
-            ready.set_ready();
-            let shutdown_ready = ready.clone();
-            let result = axum::serve(listener, api::router_with_readiness(app, ready.clone())).with_graceful_shutdown(async move {
-                let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
-                tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
-                shutdown_ready.stop();
-            }).await;
-            result?;
-            Ok(())
-        }.await;
-        ready.stop();
-        let engine_result = tokio::task::spawn_blocking(move || {
-            eng.join().map_err(|_| anyhow::anyhow!("engine thread panicked"))?
-        }).await;
-        peer.shutdown().await;
-        result?;
-        engine_result??;
+async fn serve(runtime: &EngineRuntime, host: String, port: u16, model: String) -> Result<()> {
+    let ready = Readiness::default();
+    let result: Result<()> = async {
+        let addr = format!("{host}:{port}");
+        let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("bind {addr}"))?;
+        let app = Arc::new(api::App {
+            tok: runtime.tokenizer().clone(),
+            vocab: runtime.vocab_size(),
+            jobs: runtime.sender(),
+            model,
+            max_seq: runtime.args().max_seq,
+            eos: runtime.eos(),
+        });
+        ready.set_ready();
+        let shutdown_ready = ready.clone();
+        axum::serve(listener, api::router_with_readiness(app, ready.clone())).with_graceful_shutdown(async move {
+            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
+            tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
+            shutdown_ready.stop();
+        }).await?;
         Ok(())
-    })
+    }.await;
+    ready.stop();
+    result
 }

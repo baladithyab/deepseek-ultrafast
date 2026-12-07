@@ -2,9 +2,16 @@ use anyhow::Result;
 use deepseek_ultrafast_kv_transfer::{Config, DEFAULT_DIRECTORY_PREFIX, DEFAULT_REDIS_URL, PeerCache, digest};
 use std::time::Duration;
 use crate::host_budget::{self, Settings, env};
-use deepseek_ultrafast_server::cache_identity;
+use crate::cache_identity;
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Peer,
+    Local,
+}
 
 pub struct Options {
+    mode: Mode,
     config: Config,
     memory: Settings,
     profile: String,
@@ -16,7 +23,15 @@ fn decode_numerics() -> String {
 
 impl Options {
     pub fn new(engine: &crate::engine::EngineArgs) -> Result<Self> {
-        let bind = deepseek_ultrafast_kv_transfer::kv_address()?;
+        let (mode, bind, redis_url) = match env("DSUF_KV_MODE")?.as_deref() {
+            None | Some("peer") => (
+                Mode::Peer,
+                deepseek_ultrafast_kv_transfer::kv_address()?,
+                env("DSUF_REDIS_URL")?.unwrap_or_else(|| DEFAULT_REDIS_URL.into()),
+            ),
+            Some("local") => (Mode::Local, std::net::SocketAddr::from(([0, 0, 0, 0], 0)), String::new()),
+            Some(other) => anyhow::bail!("unknown DSUF_KV_MODE {other:?}; expected peer or local"),
+        };
         let tg2 = deepseek_ultrafast_cuda::profile::sm103();
         let profile = format!(
             "deepseek-ultrafast-kv-snapshot-v3-image-v2\0tp={}\0max_seq={}\0config={}\0tokenizer={}\0tcgemv2={}",
@@ -26,9 +41,10 @@ impl Options {
             tg2 as u8,
         );
         Ok(Self {
+            mode,
             profile,
             config: Config {
-                redis_url: env("DSUF_REDIS_URL")?.unwrap_or_else(|| DEFAULT_REDIS_URL.into()),
+                redis_url,
                 directory_prefix: DEFAULT_DIRECTORY_PREFIX.into(),
                 fingerprint: String::new(),
                 bind,
@@ -43,8 +59,10 @@ impl Options {
         })
     }
 
-    pub fn with_token_text(mut self, text: std::sync::Arc<deepseek_ultrafast_kv_transfer::TokenText>) -> Self {
-        self.config.token_text = Some(text);
+    pub fn with_token_text(mut self, text: impl FnOnce() -> std::sync::Arc<deepseek_ultrafast_kv_transfer::TokenText>) -> Self {
+        if matches!(self.mode, Mode::Peer) {
+            self.config.token_text = Some(text());
+        }
         self
     }
 
@@ -54,7 +72,7 @@ impl Options {
 
     pub async fn start(&self, raw_image_max: usize, checkpoint: &str) -> Result<PeerCache> {
         let available = host_budget::sample()?;
-        let budget = self.memory.resolve(available.effective, raw_image_max)?;
+        let budget = self.memory.resolve(available.effective, raw_image_max, matches!(self.mode, Mode::Peer))?;
         deepseek_ultrafast_logging::diagnostic!("KV host budget after ALL-rank CUDA graph warmup: host_available={} effective_available={} fraction={} gross={} payload_lru={} max_snapshot={} registered_limit={} heap_slack={} fp4={} cgroup_limits={:?}",
             available.host, available.effective, Settings::FRACTION, budget.gross, budget.cache,
             budget.snapshot, budget.registered, budget.heap_slack, true, available.limits);
@@ -64,6 +82,9 @@ impl Options {
         config.max_bytes = budget.cache;
         config.max_snapshot_bytes = budget.snapshot;
         config.rdma_bytes = budget.registered;
-        PeerCache::start(config).await
+        match self.mode {
+            Mode::Peer => PeerCache::start(config).await,
+            Mode::Local => PeerCache::start_local(config),
+        }
     }
 }

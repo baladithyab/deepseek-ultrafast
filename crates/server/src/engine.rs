@@ -12,8 +12,8 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Barrier, Mutex, OnceLock};
 use std::time::Instant;
 use deepseek_ultrafast_logging::{Event as LogEvent, emit, ms};
-use deepseek_ultrafast_server::request_log::Decode;
-use deepseek_ultrafast_server::request_queue::Queue;
+use crate::request_log::Decode;
+use crate::request_queue::Queue;
 
 struct StartupLog(Mutex<Option<(bool, Instant)>>);
 impl StartupLog {
@@ -36,13 +36,34 @@ impl StartupLog {
     }
 }
 impl Drop for StartupLog { fn drop(&mut self) { self.end(false); } }
-pub use deepseek_ultrafast_server::generation::{Event, Finish, Job};
+use crate::generation::{Event, Finish, Job};
 
+/// Static configuration of the GPU engine: checkpoint, device set, context length and prefill chunk.
+#[derive(Clone, Debug)]
 pub struct EngineArgs {
     pub ckpt: PathBuf,
+    /// CUDA ordinals, one rank (thread) per entry; the length is the tensor-parallel size.
     pub gpus: Vec<i32>,
     pub max_seq: usize,
     pub chunk: usize,
+}
+
+impl Default for EngineArgs {
+    /// The `serve` binary's defaults: `/models`, GPUs 0..8, a 1 Mi-token context and 8192-token prefill chunks.
+    fn default() -> Self {
+        Self { ckpt: PathBuf::from("/models"), gpus: (0..8).collect(), max_seq: 1048576, chunk: 8192 }
+    }
+}
+
+impl EngineArgs {
+    /// Rejects an empty GPU list or one that names a device twice.
+    pub fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.gpus.is_empty() && self.gpus.iter().enumerate().all(|(i, gpu)| !self.gpus[..i].contains(gpu)),
+            "gpus must name at least one GPU, each at most once"
+        );
+        Ok(())
+    }
 }
 
 struct Shared {
@@ -93,6 +114,8 @@ impl Shared {
     }
 }
 
+/// Runs a CPU helper thread body. A panic is fatal for the whole process: the helpers feed the rank threads, which
+/// are blocked on GPU barriers and cannot continue without them, so there is nothing to recover into.
 fn cpu_worker(task: impl FnOnce()) {
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)).is_err() {
         deepseek_ultrafast_logging::flush_fatal();
@@ -102,7 +125,7 @@ fn cpu_worker(task: impl FnOnce()) {
 
 fn align_job(job: &mut Job, mut candidate: Candidate, max_seq: usize) -> Candidate {
     let Some(aligned) = candidate.aligned.take() else { return candidate };
-    if deepseek_ultrafast_server::generation::max_new_limit(aligned.tokens.len(), max_seq) < job.max_new {
+    if crate::generation::max_new_limit(aligned.tokens.len(), max_seq) < job.max_new {
         return candidate;
     }
     let images = job.images.as_ref().map(|im| Arc::new(im.shifted(aligned.at, aligned.shift)));
@@ -114,7 +137,26 @@ fn align_job(job: &mut Job, mut candidate: Candidate, max_seq: usize) -> Candida
     candidate
 }
 
-pub fn run(args: EngineArgs, incoming: Receiver<Job>, ready: std::sync::mpsc::Sender<Arc<PeerCache>>, startup: crate::peer::Options, runtime: tokio::runtime::Handle) -> Result<()> {
+/// Loads the model on `args.gpus` and serves `incoming` until it closes; returns once the
+/// accepted work has drained and every rank thread has exited. Rank 0 sends the KV peer on `ready` once all
+/// ranks are warmed up, before the first request is taken.
+///
+/// # Failure model
+///
+/// Only failures before the rank threads start are returned as `Err`: `args.gpus` empty, an unreadable config or
+/// checkpoint. After that the ranks share GPU barriers, NVLS peer state and one device context each, so a rank that
+/// stops early leaves the others blocked at their next barrier or collective; nothing here can resynchronise them.
+/// Therefore:
+/// - an `Err` from any rank thread (device init, weight load, graph capture, KV peer startup, or a per-request
+///   error such as a required-RDMA KV failure) logs the termination record, flushes the log and calls
+///   `std::process::exit(1)`;
+/// - a panic in a CPU helper thread (checkpoint fingerprint, ingress, KV preparation) does the same;
+/// - a required-RDMA failure in KV preparation, or in the publisher thread, does the same;
+/// - a panic in a rank thread is not caught: it is only reported by the panic hook, and the remaining ranks stay
+///   blocked at the next barrier, so `run` does not return.
+///
+/// An embedding process is killed by any of these exactly as the HTTP server is.
+pub(crate) fn run(args: EngineArgs, incoming: Receiver<Job>, ready: std::sync::mpsc::Sender<Arc<PeerCache>>, startup: crate::peer::Options, runtime: tokio::runtime::Handle) -> Result<()> {
     let startup_log = StartupLog::new();
     let _ = rayon::ThreadPoolBuilder::new().stack_size(64 << 20).build_global();
     let tp = args.gpus.len();

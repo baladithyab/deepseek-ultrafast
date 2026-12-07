@@ -2,7 +2,7 @@
 
 `crates/server` wraps the engine in an HTTP server that speaks the OpenAI API.
 
-**Required:** Redis (`DSUF_REDIS_URL`, default `redis://127.0.0.1:6379`; run it without
+**Default peer mode (`DSUF_KV_MODE=peer`) requires** Redis (`DSUF_REDIS_URL`, default `redis://127.0.0.1:6379`; run it without
 persistence: `redis-server --save '' --appendonly no`), an active RDMA port (every ACTIVE
 port is used; `UCX_NET_DEVICES` restricts them), and an address peers can reach for KV transfer:
 `DSUF_KV_HOST` (default: the machine's first network address, as `hostname -I` lists it) and
@@ -13,6 +13,12 @@ Keep checkpoint files immutable while the server is running. Changing any checkp
 shard gives the replica a separate cache namespace; replicas using the previous
 fingerprint calculation cannot share caches with this version. Startup includes a
 full read of the checkpoint shards, which runs while the weights are loaded onto the GPUs.
+
+Set `DSUF_KV_MODE=local` to retain bounded, exact-token session snapshots on a single replica.
+This mode does not connect to Redis, listen for peers, or register buffers for RDMA.
+Requests on another replica or after a restart recompute. Local mode is a runtime setting;
+the `serve` binary still builds with the same system dependencies as peer mode.
+
 Generation requests accept the conversation ID as `X-Session-ID`, `Session-ID`, or the
 `X-Claude-Code-Session-ID` / `X-DeepSeek-Harness-Session-ID` that Claude Code and DeepSeek Harness send. Multi-turn requests without one return HTTP 400; a headerless single-turn request gets a generated ID. Blank or
 ambiguous IDs also return HTTP 400. JSON/SSE responses return the selected ID and its

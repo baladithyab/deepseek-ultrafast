@@ -15,5 +15,17 @@ pub mod readiness;
 pub mod stream;
 pub mod token_cache;
 pub mod token_text;
+
+#[cfg(feature = "gpu")]
+mod engine;
+#[cfg(feature = "gpu")]
+mod host_budget;
+#[cfg(feature = "gpu")]
+mod peer;
+#[cfg(feature = "gpu")]
+mod publisher;
+#[cfg(feature = "gpu")]
+pub mod runtime;
+
 #[cfg(test)]
 pub mod test_support;

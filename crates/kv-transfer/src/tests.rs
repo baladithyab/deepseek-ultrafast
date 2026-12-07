@@ -29,7 +29,7 @@ fn image(byte: u8) -> Arc<Stored> {
         vec![byte; 8].into(),
     ));
     let staged = rdma::heap_stage(snapshot.data.clone());
-    Arc::new(Stored { snapshot, staged })
+    Arc::new(Stored { snapshot, staged: Some(staged) })
 }
 #[test]
 fn lease_pins_registered_generation_across_invalidation_replacement_and_lru() {
@@ -53,7 +53,7 @@ fn lease_pins_registered_generation_across_invalidation_replacement_and_lru() {
     state.invalidate("s", revision(11));
     assert!(state.entries.is_empty());
     state.insert("s".into(), revision(12), image(2), cfg.max_bytes);
-    assert_eq!(state.leases[&lease].stored.staged.handle, handle);
+    assert_eq!(state.leases[&lease].stored.staged.as_ref().unwrap().handle, handle);
     assert_eq!(&state.leases[&lease].stored.snapshot.data[..], &[1; 8]);
     assert!(weak.upgrade().is_some());
     state.serve(Fetch::Close { lease }, &cfg);
@@ -77,7 +77,7 @@ fn entries_serve_identical_images_and_stop_at_a_changed_one() {
         let n = tokens.len();
         let snapshot = Arc::new(Snapshot::encoded("p".into(), tokens, images, 0, [0, n, n], vec![Segment::raw(8)], vec![1u8; 8].into()));
         let staged = rdma::heap_stage(snapshot.data.clone());
-        Arc::new(Stored { snapshot, staged })
+        Arc::new(Stored { snapshot, staged: Some(staged) })
     };
     let prompt = vec![1, 2, IM, IM, IM, 3, 4];
     let mut full = prompt.clone();
@@ -132,4 +132,256 @@ fn full_with(entry: &Entry, tail: &[i32]) -> Vec<i32> {
     let mut next = entry.stored.snapshot.manifest.tokens.clone();
     next.extend_from_slice(tail);
     next
+}
+
+#[test]
+fn unstaged_resident_snapshots_are_never_served_to_peers() {
+    let mut state = State::default();
+    let cfg = config();
+    let snapshot = Arc::new(Snapshot::new("p".into(), vec![1, 2], 0, [0, 2, 2], vec![8], vec![1; 8].into()));
+    state.insert("s".into(), revision(1), Arc::new(Stored { snapshot, staged: None }), cfg.max_bytes);
+    for request in [
+        Fetch::Open { key: "s".into(), revision: revision(1) },
+        Fetch::Checkpoint { key: "s".into(), revision: revision(1) },
+    ] {
+        assert!(matches!(state.serve(request, &cfg), Reply::Miss));
+    }
+    assert!(state.leases.is_empty());
+}
+
+// Local backend. No Redis, no listener, no Velo/RDMA plane: these run with --no-default-features.
+
+/// Network fields are deliberately unusable: a malformed Redis URL, a wildcard bind,
+/// no registered memory and no timeout. Only the cache budgets are meaningful.
+fn local_config() -> Config {
+    Config {
+        redis_url: "not a redis url".into(),
+        directory_prefix: String::new(),
+        fingerprint: "p".into(),
+        bind: "0.0.0.0:0".parse().unwrap(),
+        max_bytes: 16,
+        max_snapshot_bytes: 8,
+        rdma_bytes: 0,
+        max_seq: 10,
+        timeout: Duration::ZERO,
+        token_text: None,
+    }
+}
+fn local_cache() -> PeerCache {
+    PeerCache::start_local(local_config()).unwrap()
+}
+fn snap(tokens: &[i32], byte: u8) -> Arc<Snapshot> {
+    let n = tokens.len();
+    Arc::new(Snapshot::new("p".into(), tokens.to_vec(), 0, [0, n, n], vec![8], vec![byte; 8].into()))
+}
+/// Observes the session's revision, then publishes `tokens` against it.
+async fn publish(cache: &PeerCache, session: &str, tokens: &[i32], byte: u8) -> Revision {
+    let observed = cache.lookup(session, Prompt::text(&[0])).await.unwrap();
+    cache.publish(session, observed.revision, snap(tokens, byte)).await.unwrap()
+}
+/// The resident entry of a session: its revision and the first payload byte.
+async fn resident(cache: &PeerCache, session: &str) -> Option<(Revision, u8)> {
+    let state = cache.state.lock().await;
+    state.entries.get(&digest(session.as_bytes())).map(|e| (e.revision, e.stored.snapshot.data[0]))
+}
+
+#[test]
+fn local_start_needs_no_runtime_redis_or_bind_and_validates_budgets() {
+    // A plain test: without an async runtime any spawn, Handle::current or I/O would panic.
+    let cache = local_cache();
+    assert_eq!(cache.fingerprint(), "p");
+    assert_eq!(cache.max_bytes(), 8);
+    assert!(matches!(cache.backend, Backend::Local(_)));
+    {
+        let state = cache.state.try_lock().unwrap();
+        assert!(state.watching && state.entries.is_empty() && state.epoch.is_some());
+    }
+    let bad: [fn(&mut Config); 5] = [
+        |c| c.fingerprint.clear(),
+        |c| c.max_bytes = 0,
+        |c| c.max_snapshot_bytes = 0,
+        |c| c.max_snapshot_bytes = c.max_bytes + 1,
+        |c| c.max_seq = 0,
+    ];
+    for break_it in bad {
+        let mut config = local_config();
+        break_it(&mut config);
+        assert!(PeerCache::start_local(config).is_err());
+    }
+}
+
+async fn start_error(config: &Config) -> String {
+    PeerCache::start(config.clone()).await.err().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn networked_start_still_rejects_bad_config_before_any_io() {
+    let mut cfg = local_config();
+    cfg.fingerprint.clear();
+    assert!(start_error(&cfg).await.contains("KV profile required"));
+    cfg.fingerprint = "p".into();
+    assert!(start_error(&cfg).await.contains("invalid KV limits"), "no RDMA budget");
+    cfg.rdma_bytes = 1;
+    assert!(start_error(&cfg).await.contains("invalid KV limits"), "no timeout");
+    cfg.timeout = Duration::from_secs(1);
+    assert!(start_error(&cfg).await.contains("routable IP"));
+    cfg.bind = "127.0.0.1:0".parse().unwrap();
+    assert!(start_error(&cfg).await.contains("invalid KV directory prefix"));
+}
+
+#[tokio::test]
+async fn local_same_session_hits_and_other_sessions_miss() {
+    let cache = local_cache();
+    let prompt = [1, 2, 3];
+    let miss = cache.lookup("a", Prompt::text(&prompt)).await.unwrap();
+    assert!(miss.snapshot.is_none() && !miss.is_local() && !miss.needs_onboard());
+    let published = cache.publish("a", miss.revision, snap(&[1, 2], 7)).await.unwrap();
+    assert_eq!(published.epoch, miss.revision.epoch);
+    assert!(published.sequence > miss.revision.sequence);
+
+    let hit = cache.lookup("a", Prompt::text(&prompt)).await.unwrap();
+    assert!(hit.is_local() && !hit.needs_onboard());
+    assert!(hit.staged.is_none() && hit.aligned.is_none());
+    assert_eq!(hit.revision, published);
+    assert_eq!(&hit.snapshot.as_ref().unwrap().data[..], &[7; 8]);
+
+    // Exact tokens: a prompt that shares nothing with the stored tokens reuses nothing.
+    let unrelated = cache.lookup("a", Prompt::text(&[9, 9, 9])).await.unwrap();
+    assert!(unrelated.snapshot.is_none() && !unrelated.is_local());
+    // Another session never sees it and is not given the same revision.
+    let other = cache.lookup("b", Prompt::text(&prompt)).await.unwrap();
+    assert!(other.snapshot.is_none() && !other.is_local() && !other.needs_onboard());
+    assert_ne!(other.revision, hit.revision);
+    // A queued candidate cannot be revalidated for another session, only for its own.
+    let error = cache.revalidate("b", Prompt::text(&prompt), hit.clone()).await.err().unwrap();
+    assert!(error.to_string().contains("another session"), "{error:#}");
+    let again = cache.revalidate("a", Prompt::text(&prompt), hit).await.unwrap();
+    assert!(again.is_local() && !again.needs_onboard());
+    assert_eq!(again.revision, published);
+    // A one-token prompt reuses nothing but still reports the revision to publish against.
+    let short = cache.lookup("a", Prompt::text(&[1])).await.unwrap();
+    assert!(short.snapshot.is_none());
+    assert_eq!(short.revision, published);
+    // There is no donor to onboard from.
+    assert!(cache.onboard_named("a", &again, None).await.is_err());
+}
+
+#[tokio::test]
+async fn local_publication_is_monotonic_and_rejects_stale_or_invalid_revisions() {
+    let cache = local_cache();
+    let observed = cache.lookup("a", Prompt::text(&[0])).await.unwrap().revision;
+    // Two requests observed the same revision: only the first publication wins.
+    let racing = cache.lookup("a", Prompt::text(&[0])).await.unwrap().revision;
+    assert_eq!(racing, observed);
+    let first = cache.publish("a", observed, snap(&[1, 2], 1)).await.unwrap();
+    let stale = cache.publish("a", racing, snap(&[1, 2], 2)).await.err().unwrap();
+    assert!(stale.to_string().contains("generation advanced"), "{stale:#}");
+    assert_eq!(resident(&cache, "a").await, Some((first, 1)));
+    // The same job continues from the revision it was given.
+    let second = cache.publish("a", first, snap(&[1, 2, 3], 3)).await.unwrap();
+    assert!(second.sequence > first.sequence);
+    assert!(cache.publish("a", first, snap(&[1, 2], 4)).await.is_err());
+    assert_eq!(resident(&cache, "a").await, Some((second, 3)));
+    // Foreign epoch, an invented sequence and a never-observed session are all fenced.
+    for invented in [
+        Revision { epoch: Uuid::new_v4(), sequence: second.sequence },
+        Revision { epoch: second.epoch, sequence: second.sequence + 100 },
+    ] {
+        assert!(cache.publish("a", invented, snap(&[1, 2], 5)).await.is_err());
+    }
+    let never = Revision { epoch: second.epoch, sequence: 1 };
+    assert!(cache.publish("never-observed", never, snap(&[1, 2], 5)).await.is_err());
+    assert_eq!(resident(&cache, "never-observed").await, None);
+    // Invalid publications are rejected without consuming the observed revision.
+    let current = cache.lookup("a", Prompt::text(&[0])).await.unwrap().revision;
+    assert_eq!(current, second);
+    let foreign_profile = Arc::new(Snapshot::new("other".into(), vec![1, 2], 0, [0, 2, 2], vec![8], vec![0; 8].into()));
+    let oversized = Arc::new(Snapshot::new("p".into(), vec![1, 2], 0, [0, 2, 2], vec![9], vec![0; 9].into()));
+    let too_long = Arc::new(Snapshot::new("p".into(), (0..11).collect(), 0, [0, 11, 11], vec![8], vec![0; 8].into()));
+    for invalid in [foreign_profile, oversized, too_long] {
+        assert!(cache.publish("a", current, invalid).await.is_err());
+    }
+    assert!(cache.publish_with_input("a", current, snap(&[1, 2], 6), 0).await.is_err());
+    assert!(cache.publish_with_input("a", current, snap(&[1, 2], 6), 3).await.is_err());
+    assert_eq!(resident(&cache, "a").await, Some((second, 3)));
+    assert!(cache.publish("a", current, snap(&[1, 2], 8)).await.is_ok());
+}
+
+#[tokio::test]
+async fn local_eviction_turns_candidates_into_misses_and_keeps_stale_publications_fenced() {
+    let cache = local_cache(); // the budget holds two snapshots
+    let a1 = publish(&cache, "a", &[1, 2], 1).await;
+    let b1 = publish(&cache, "b", &[3, 4], 2).await;
+    let candidate_b = cache.lookup("b", Prompt::text(&[3, 4, 5])).await.unwrap();
+    assert!(candidate_b.is_local() && candidate_b.snapshot.is_some());
+    assert!(cache.lookup("a", Prompt::text(&[1, 2, 3])).await.unwrap().is_local());
+    // "b" is now the least recently used entry, so publishing "c" evicts it.
+    let c1 = publish(&cache, "c", &[5, 6], 3).await;
+    assert_eq!(resident(&cache, "a").await, Some((a1, 1)));
+    assert_eq!(resident(&cache, "b").await, None);
+    assert_eq!(resident(&cache, "c").await, Some((c1, 3)));
+    // The queued candidate revalidates to a miss instead of resurrecting the freed snapshot.
+    let lost = cache.revalidate("b", Prompt::text(&[3, 4, 5]), candidate_b).await.unwrap();
+    assert!(lost.snapshot.is_none() && !lost.is_local() && !lost.needs_onboard());
+    assert_eq!(lost.revision, b1);
+    // Eviction does not forget the session's generation: older observations stay fenced.
+    let older = Revision { epoch: b1.epoch, sequence: b1.sequence - 1 };
+    let fenced = cache.publish("b", older, snap(&[3, 4], 9)).await.err().unwrap();
+    assert!(fenced.to_string().contains("ownership changed"), "{fenced:#}");
+    assert_eq!(resident(&cache, "b").await, None);
+    // The revision observed after eviction publishes again, within the same budget.
+    let again = cache.publish("b", lost.revision, snap(&[3, 4], 9)).await.unwrap();
+    assert!(again.sequence > b1.sequence);
+    assert_eq!(resident(&cache, "b").await, Some((again, 9)));
+    let hit = cache.lookup("b", Prompt::text(&[3, 4, 5])).await.unwrap();
+    assert_eq!(hit.revision, again);
+    assert_eq!(hit.snapshot.unwrap().data[0], 9);
+    assert_eq!(cache.state.lock().await.entries.len(), 2);
+}
+
+#[tokio::test]
+async fn local_shutdown_clears_the_cache_and_rejects_further_use() {
+    let cache = local_cache();
+    let revision = publish(&cache, "a", &[1, 2], 1).await;
+    let held = cache.lookup("a", Prompt::text(&[1, 2, 3])).await.unwrap();
+    cache.shutdown().await;
+    {
+        let state = cache.state.lock().await;
+        assert!(!state.watching && state.entries.is_empty() && state.leases.is_empty());
+    }
+    let Backend::Local(local) = &cache.backend else { panic!("local backend") };
+    assert!(local.ledger().records.is_empty());
+    assert!(cache.lookup("a", Prompt::text(&[1, 2, 3])).await.is_err());
+    assert!(cache.revalidate("a", Prompt::text(&[1, 2, 3]), held.clone()).await.is_err());
+    assert!(cache.publish("a", revision, snap(&[1, 2], 2)).await.is_err());
+    // Shutdown is idempotent, and a candidate handed out earlier keeps its own snapshot.
+    cache.shutdown().await;
+    assert_eq!(&held.snapshot.unwrap().data[..], &[1; 8]);
+}
+
+#[test]
+fn ledger_is_bounded_and_never_forgets_resident_sessions() {
+    let mut ledger = Ledger::new(3);
+    let mut resident = HashMap::new();
+    let live = ledger.lookup("live", &resident);
+    resident.insert("live".to_string(), Entry {
+        stored: image(1), checkpoint: None, revision: live, used: 0,
+        last_used: Instant::now(), session_id: None,
+    });
+    let first = ledger.lookup("x1", &resident);
+    for key in ["x2", "x3", "x4", "x5"] {
+        ledger.lookup(key, &resident);
+    }
+    assert_eq!(ledger.records.len(), 3);
+    assert_eq!(ledger.lookup("live", &resident), live);
+    // A forgotten session is fenced; asking again mints a newer generation.
+    assert!(ledger.claim("x1", first).is_err());
+    let again = ledger.lookup("x1", &resident);
+    assert!(again.sequence > first.sequence);
+    assert!(ledger.claim("x1", first).is_err());
+    let claimed = ledger.claim("x1", again).unwrap();
+    assert!(claimed.sequence > again.sequence);
+    assert!(ledger.claim("x1", again).is_err());
+    assert!(ledger.claim("live", Revision { epoch: Uuid::new_v4(), ..live }).is_err());
+    assert!(ledger.claim("live", live).is_ok());
 }
