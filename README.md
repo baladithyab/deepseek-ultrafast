@@ -3,9 +3,10 @@
 An ultra-fast inference engine for **DeepSeek-V4.1-Flash** for `sm_100a` and `sm_103a`. It supports 1M context length and multi-server KV cache sharing.
 
 **Modified fork.** The `bis-vllm-adapter` branch adds an embeddable Rust runtime, Redis-free local KV,
-and [PyO3 token bindings](crates/python/README.md) for internal adapter evaluation. See the
-[adapter contract](docs/BIS-VLLM-ADAPTER.md). The [Elastic License 2.0](LICENSE), including its
-managed-service restriction, still applies.
+[PyO3 token bindings](crates/python/README.md), and a [pinned vLLM adapter](adapters/vllm/README.md)
+for internal evaluation. The [adapter contract](docs/BIS-VLLM-ADAPTER.md) lists the remaining
+qualification steps. The [Elastic License 2.0](LICENSE), including its managed-service restriction,
+still applies.
 
 ## Performance
 

@@ -94,6 +94,37 @@ def test_slow_consumer_gets_coalesced_deltas_in_order(vllm_config):
     run(scenario())
 
 
+@pytest.mark.parametrize("extra_event", [False, True])
+def test_done_waits_for_native_release(vllm_config, extra_event):
+    async def scenario():
+        client, engine = make_client(vllm_config)
+        await add(client, "a")
+        stream = engine.streams["a"]
+        stream.push(started(3, 0))
+        stream.push(tokens(10))
+        assert by_id(await client.get_output_async())["a"].new_token_ids == [10]
+
+        stream.push(done("length", 1), release=False)
+        await wait_until(stream._queue.empty)
+        assert client.dp_engines_running()
+        assert not await client.reset_prefix_cache_async()
+        assert engine.reset_calls == 0
+
+        if extra_event:
+            stream.push(tokens(11))
+        else:
+            stream.end()
+        out = by_id(await client.get_output_async())["a"]
+        if extra_event:
+            assert out.finish_reason == FinishReason.ERROR
+            assert "after done" in out.error.message
+        else:
+            assert out.finish_reason == FinishReason.LENGTH
+            assert await client.reset_prefix_cache_async()
+
+    run(scenario())
+
+
 def test_backpressure_stops_reading_a_stream_whose_output_is_not_consumed(vllm_config):
     async def scenario():
         client, engine = make_client(vllm_config, max_pending=4)

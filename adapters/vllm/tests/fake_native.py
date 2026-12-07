@@ -60,13 +60,13 @@ class FakeStream:
         self.cancelled = False
 
     # -- driven by the engine or a test --
-    def push(self, event: FakeEvent) -> None:
+    def push(self, event: FakeEvent, *, release: bool = True) -> None:
         self._put(event)
-        if event.kind == "done":
+        if event.kind == "done" and release:
             self._put(None)
 
     def end(self) -> None:
-        """Close without a terminal event, as a stream that ends early."""
+        """Close the stream, independently of its terminal event."""
         self._put(None)
 
     def fail(self, error: BaseException | None = None) -> None:

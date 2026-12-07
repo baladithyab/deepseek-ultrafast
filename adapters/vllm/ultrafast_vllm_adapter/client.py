@@ -216,7 +216,7 @@ class UltraFastEngineCoreClient(EngineCoreClient):
     # -- one task per request ----------------------------------------------
 
     async def _pump(self, state: _RequestState) -> None:
-        """Read one request's native stream until its terminal event."""
+        """Read native output and keep the request active until the native job is released."""
         request_id = state.plan.request_id
         translator = state.translator
         try:
@@ -231,6 +231,8 @@ class UltraFastEngineCoreClient(EngineCoreClient):
                     self._on_stream_end(state, None)
                     return
                 output = translator.on_event(event)
+                if translator.finished and await state.stream.next_event() is not None:
+                    raise NativeProtocolError("native stream returned an event after done")
                 if output is not None and not state.aborted:
                     self._publish(output)
             self._log_finished(state)
