@@ -1,0 +1,38 @@
+[package]
+name = "deepseek-ultrafast-python"
+edition.workspace = true
+version.workspace = true
+description = "In-process Python binding of the UltraFast runtime (text-only, token ids in, token ids out)"
+license-file = "../../LICENSE"
+publish = false
+
+[lib]
+name = "ultrafast_native"
+crate-type = ["cdylib"]
+
+[features]
+# `gpu` brings in the real engine (Linux, CUDA 13 toolkit, OpenCV headers). Without it the module still imports and
+# provides the event/stream types, but has no `Engine`; there is no stand-in engine. `ENGINE_AVAILABLE` reports which.
+default = ["gpu"]
+gpu = [
+    "dep:deepseek-ultrafast-server",
+    "dep:deepseek-ultrafast-kv-transfer",
+    "dep:deepseek-ultrafast-model",
+]
+# Set by pyproject.toml for wheel builds; leave off for `cargo test`, which has to link libpython.
+extension-module = ["pyo3/extension-module"]
+# Stable-ABI wheel (cp311-abi3) so one wheel serves every CPython the vLLM pin allows (>=3.11,<3.15).
+abi3 = ["pyo3/abi3-py311"]
+
+[dependencies]
+pyo3 = "0.27"
+pyo3-async-runtimes = { version = "0.27", features = ["tokio-runtime"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+deepseek-ultrafast-server = { path = "../server", optional = true }
+deepseek-ultrafast-kv-transfer = { path = "../kv-transfer", default-features = false, optional = true }
+deepseek-ultrafast-model = { path = "../model", optional = true }
+
+[dev-dependencies]
+# The embedded-interpreter tests start CPython themselves; wheel builds never see this feature.
+pyo3 = { version = "0.27", features = ["auto-initialize"] }
+tokio = { version = "1", features = ["macros", "rt", "test-util", "time"] }

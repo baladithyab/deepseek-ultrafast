@@ -1,0 +1,237 @@
+"""Engine conformance against a real checkpoint. Linux with CUDA only; skipped everywhere else.
+
+Nothing here has been run: it needs the model on disk and the GPUs named below.
+
+    ULTRAFAST_NATIVE_CKPT=/models ULTRAFAST_NATIVE_GPUS=0,1,2,3 pytest crates/python/tests/test_engine.py -v
+
+Optional: ULTRAFAST_NATIVE_MAX_SEQ (default 65536), ULTRAFAST_NATIVE_CHUNK (default 8192),
+ULTRAFAST_NATIVE_LONG_PROMPT_IDS (a JSON list of token ids whose completion runs long, for the slow-consumer test).
+
+The engine is a once-per-process singleton, so the tests share one instance and the last test closes it. Ids come from
+the public tokenizer for deepseek-ai/DeepSeek-V4.1-Flash (docs/BIS-VLLM-ADAPTER.md, section 9).
+"""
+
+import asyncio
+import json
+import os
+import sys
+import time
+
+import pytest
+
+import ultrafast_native as native
+
+CKPT = os.environ.get("ULTRAFAST_NATIVE_CKPT")
+
+pytestmark = pytest.mark.skipif(
+    sys.platform != "linux" or not native.ENGINE_AVAILABLE or not CKPT,
+    reason="needs a Linux build with the engine and ULTRAFAST_NATIVE_CKPT pointing at the checkpoint",
+)
+
+HELLO = [19923, 14, 2058, 3]  # "Hello, world!"
+CAPITAL = [671, 6102, 294, 8760, 344]  # "The capital of France is"
+IMAGE_PLACEHOLDER = 129264
+MAX_SEQ = int(os.environ.get("ULTRAFAST_NATIVE_MAX_SEQ", "65536"))
+WAIT = 120  # seconds any one event may take, so a hang fails instead of stalling the run
+
+
+@pytest.fixture(scope="module")
+def engine():
+    gpus = [int(g) for g in os.environ.get("ULTRAFAST_NATIVE_GPUS", "0,1,2,3").split(",")]
+    eng = native.Engine(CKPT, gpus, MAX_SEQ, int(os.environ.get("ULTRAFAST_NATIVE_CHUNK", "8192")))
+    yield eng
+    eng.close()
+
+
+async def next_event(stream):
+    return await asyncio.wait_for(stream.next_event(), WAIT)
+
+
+async def drain(stream):
+    """Every event up to and including the terminal None."""
+    events = []
+    while (event := await next_event(stream)) is not None:
+        events.append(event)
+    return events
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def submit(engine, request_id, tokens=HELLO, max_tokens=16, seed=7, stops=()):
+    return engine.submit(request_id, list(tokens), max_tokens, seed, list(stops))
+
+
+def terminal(events):
+    done = [e for e in events if e.kind == "done"]
+    assert len(done) == 1, [e.kind for e in events]
+    assert events[-1] is done[0], "done must be the last event"
+    return done[0]
+
+
+def test_one_request_streams_started_tokens_done_then_none(engine):
+    assert engine.is_running()
+
+    async def go():
+        stream = submit(engine, "contract", max_tokens=24)
+        events = await drain(stream)
+        assert await next_event(stream) is None  # None repeats
+        return events
+
+    events = run(go())
+    assert events[0].kind == "started"
+    assert events[0].prompt_tokens == len(HELLO)
+    assert events[0].cached_tokens == 0  # request-local scope: no cross-request reuse in stage 1
+    assert events[0].token_ids is None and events[0].finish_reason is None
+    done = terminal(events)
+    assert done.finish_reason in ("stop", "length")
+    assert done.token_ids is None and done.prompt_tokens is None
+    tokens = [t for e in events if e.kind == "tokens" for t in e.token_ids]
+    assert len(tokens) == done.completion_tokens <= 24
+    assert all(isinstance(t, int) for t in tokens)
+    if done.finish_reason == "length":
+        assert done.completion_tokens == 24
+
+
+def test_a_max_tokens_beyond_the_engine_limit_is_clamped_not_refused(engine):
+    async def go():
+        stream = submit(engine, "clamp", max_tokens=10**12)
+        stream.cancel()  # do not generate the engine's whole output budget
+        return await drain(stream)
+
+    assert terminal(run(go())).finish_reason in ("cancelled", "stop", "length")
+
+
+def test_invalid_requests_raise_value_error_and_leak_nothing(engine):
+    bad = [
+        dict(request_id=""),
+        dict(tokens=[]),
+        dict(tokens=[-1]),
+        dict(tokens=[10**9]),
+        dict(tokens=[IMAGE_PLACEHOLDER]),
+        dict(tokens=[5] * MAX_SEQ),  # leaves no room for output
+        dict(max_tokens=0),
+        dict(max_tokens=-5),
+        dict(stops=[-3]),
+        dict(stops=[10**9]),
+    ]
+    for case in bad:
+        args = dict(request_id="bad", tokens=HELLO, max_tokens=8, seed=1, stops=()) | case
+        with pytest.raises(ValueError):
+            submit(engine, **args)
+    with pytest.raises(OverflowError):  # the caller wraps a signed seed into u64
+        submit(engine, "bad", seed=-1)
+    # The same id and seed wrapped by the caller are fine, and nothing above reserved the id or the engine.
+    run(drain(submit(engine, "bad", seed=-1 & (2**64 - 1))))
+    assert engine.reset_prefix_cache() is True
+
+
+def test_a_live_request_id_is_reserved_and_reusable_once_the_stream_returns_none(engine):
+    async def go():
+        first = submit(engine, "dup", max_tokens=10**6)
+        with pytest.raises(ValueError):
+            submit(engine, "dup")
+        assert engine.cancel("dup") is True
+        events = await drain(first)
+        assert terminal(events).finish_reason in ("cancelled", "stop", "length")
+        # None is the release barrier: the id is free and the engine no longer holds the request.
+        assert engine.cancel("dup") is False
+        return await drain(submit(engine, "dup"))
+
+    terminal(run(go()))
+
+
+def test_cancel_in_flight_frees_the_slot_for_the_next_request(engine):
+    async def go():
+        stream = submit(engine, "cancel-mid", max_tokens=10**6)
+        while (event := await next_event(stream)).kind != "tokens":
+            pass
+        stream.cancel()
+        done = terminal([event] + await drain(stream))
+        assert done.finish_reason in ("cancelled", "stop", "length")
+        return await drain(submit(engine, "after-cancel", max_tokens=8))
+
+    terminal(run(go()))
+
+
+def test_a_dropped_stream_cancels_and_its_id_returns_once_the_engine_lets_go(engine):
+    async def go():
+        stream = submit(engine, "dropped", max_tokens=10**6)
+        assert (await next_event(stream)).kind == "started"
+        del stream  # cancels; the id stays reserved until the engine drops the job
+        deadline = time.monotonic() + WAIT
+        while True:
+            try:
+                return await drain(submit(engine, "dropped", max_tokens=8))
+            except ValueError:
+                assert time.monotonic() < deadline, "the engine never released the dropped request"
+                await asyncio.sleep(0.05)
+
+    terminal(run(go()))
+
+
+def test_reset_is_false_while_any_request_is_active_and_true_once_idle(engine):
+    async def go():
+        stream = submit(engine, "busy", max_tokens=10**6)
+        assert engine.reset_prefix_cache() is False  # queued or running
+        assert (await next_event(stream)).kind == "started"
+        assert engine.reset_prefix_cache() is False  # running
+        stream.cancel()
+        await drain(stream)
+        return engine.reset_prefix_cache()
+
+    assert run(go()) is True
+
+
+def test_requests_queue_behind_the_single_running_slot(engine):
+    async def go():
+        streams = [submit(engine, f"q{i}", max_tokens=12) for i in range(3)]
+        return await asyncio.gather(*(drain(s) for s in streams))
+
+    for events in run(go()):
+        assert terminal(events).completion_tokens <= 12
+
+
+def test_a_slow_consumer_fails_with_runtime_error_instead_of_stalling_the_engine(engine):
+    long_prompt = os.environ.get("ULTRAFAST_NATIVE_LONG_PROMPT_IDS")
+    if not long_prompt:
+        pytest.skip("set ULTRAFAST_NATIVE_LONG_PROMPT_IDS to a prompt whose completion runs for thousands of tokens")
+
+    async def go():
+        stream = submit(engine, "slow", tokens=json.loads(long_prompt), max_tokens=100_000)
+        await asyncio.sleep(30)  # far longer than the event buffer holds at the decode rate
+        try:
+            events = await drain(stream)
+        except RuntimeError as error:
+            assert "overflowed" in str(error)
+            assert await next_event(stream) is None  # waits for the release, then ends
+            return True
+        return events  # finished inside the buffer: nothing to prove
+
+    outcome = run(go())
+    if outcome is not True:
+        pytest.skip("the request completed within the event buffer; use a longer completion")
+    # The cancelled request freed the engine.
+    terminal(run(drain(submit(engine, "after-slow", max_tokens=8))))
+
+
+def test_zz_close_cancels_live_requests_is_final_and_idempotent(engine):
+    async def go():
+        stream = submit(engine, "closing", max_tokens=10**6)
+        assert (await next_event(stream)).kind == "started"
+        await asyncio.to_thread(engine.close)  # blocks until the runtime has drained and exited
+        events = await drain(stream)
+        assert terminal(events).finish_reason in ("cancelled", "stop", "length")
+
+    run(go())
+    engine.close()  # again: no error, nothing left to join
+    assert engine.is_running() is False
+    with pytest.raises(RuntimeError):
+        submit(engine, "late")
+    with pytest.raises(RuntimeError):
+        engine.reset_prefix_cache()
+    assert engine.cancel("closing") is False
+    # The runtime is a once-per-process singleton: a new engine cannot be started after this one.
+    with pytest.raises(RuntimeError):
+        native.Engine(CKPT, [0], MAX_SEQ, 8192)

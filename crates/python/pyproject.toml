@@ -1,0 +1,19 @@
+[build-system]
+requires = ["maturin>=1.9.4,<2"]
+build-backend = "maturin"
+
+[project]
+name = "ultrafast-native"
+version = "0.1.0"
+description = "In-process binding of the UltraFast DeepSeek-V4.1-Flash runtime: token ids in, token ids out"
+requires-python = ">=3.11"
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Operating System :: POSIX :: Linux",
+]
+
+[tool.maturin]
+module-name = "ultrafast_native"
+# A wheel is always an extension module and, for the vLLM pin's Python range, a stable-ABI one.
+features = ["extension-module", "abi3"]
