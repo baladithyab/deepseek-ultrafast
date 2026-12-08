@@ -192,14 +192,14 @@ def test_submit_errors_map_to_vllm_errors(vllm_config):
     async def scenario():
         client, engine = make_client(vllm_config)
 
-        def reject(*args):
+        def reject(*args, **kwargs):
             raise ValueError("bad argument")
 
         engine.submit = reject
         with pytest.raises(VLLMValidationError, match="bad argument"):
             await add(client, "a")
 
-        def refuse(*args):
+        def refuse(*args, **kwargs):
             raise RuntimeError("queue closed")
 
         engine.submit = refuse
@@ -207,7 +207,7 @@ def test_submit_errors_map_to_vllm_errors(vllm_config):
             await add(client, "b")
         assert not client.resources.engine_dead
 
-        def stop_runtime(*args):
+        def stop_runtime(*args, **kwargs):
             engine.running = False  # the runtime stops under the call
             raise RuntimeError("runtime stopped")
 

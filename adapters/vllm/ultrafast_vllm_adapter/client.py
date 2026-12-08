@@ -165,6 +165,7 @@ class UltraFastEngineCoreClient(EngineCoreClient):
                 plan.max_tokens,
                 plan.seed,
                 plan.stop_token_ids,
+                cache_scope=plan.cache_scope,
             )
         except ValueError as error:
             raise VLLMValidationError(str(error)) from error

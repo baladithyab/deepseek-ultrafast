@@ -83,7 +83,7 @@ fn stream_event(event: Event) -> StreamEvent {
 struct Inner {
     runtime: Option<EngineRuntime>,
     registry: Registry,
-    /// Requests queued so far; makes each request's KV scope unique.
+    /// Submission counter for request-local cache keys.
     submissions: u64,
 }
 
@@ -109,7 +109,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    fn admit(&self, id: String, tokens: Vec<i32>, max_new: usize, seed: u64, stops: Vec<i32>) -> PyResult<Relay> {
+    fn admit(&self, id: String, tokens: Vec<i32>, max_new: usize, seed: u64, stops: Vec<i32>, cache_scope: Option<&str>) -> PyResult<Relay> {
         let mut inner = lock(&self.inner);
         let Inner { runtime, registry, submissions } = &mut *inner;
         let runtime = runtime.as_ref().ok_or_else(closed)?;
@@ -125,8 +125,7 @@ impl Engine {
         let cancel = Arc::new(AtomicBool::new(false));
         let job = Job {
             trace: Trace::native(&id),
-            // Request-local KV scope: no request can reuse another's cache in this stage.
-            session: format!("native-{submissions}"),
+            session: request::cache_session(cache_scope, *submissions),
             images: None,
             tokens: Arc::new(tokens),
             token_match: TokenMatch::Exact,
@@ -191,7 +190,9 @@ impl Engine {
     /// calling); `stop_token_ids` are added to the native end-of-sentence id. `max_tokens` is clamped to what the engine
     /// and context allow, and the request then ends with `length`; zero is refused. Raises `ValueError` for a bad
     /// argument or a `request_id` that is still active, `RuntimeError` once the engine is closed.
-    #[pyo3(signature = (request_id, token_ids, max_tokens, seed, stop_token_ids))]
+    /// A non-empty `cache_scope` enables exact-prefix reuse within this process. Pass an access-scoped key;
+    /// without one, the request cannot share KV with any other request.
+    #[pyo3(signature = (request_id, token_ids, max_tokens, seed, stop_token_ids, *, cache_scope=None))]
     fn submit(
         &self,
         py: Python<'_>,
@@ -200,6 +201,7 @@ impl Engine {
         max_tokens: i128,
         seed: u64,
         stop_token_ids: Vec<i64>,
+        cache_scope: Option<String>,
     ) -> PyResult<TokenStream> {
         let relay = py.detach(|| -> PyResult<Relay> {
             request::request_id(&request_id).map_err(PyValueError::new_err)?;
@@ -215,7 +217,7 @@ impl Engine {
                 )));
             }
             let max_new = request::output_budget(max_tokens, limit).map_err(PyValueError::new_err)?;
-            self.admit(request_id, tokens, max_new, seed, stops)
+            self.admit(request_id, tokens, max_new, seed, stops, cache_scope.as_deref())
         })?;
         Ok(TokenStream::new(relay))
     }

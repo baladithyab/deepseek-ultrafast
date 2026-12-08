@@ -182,6 +182,23 @@ def test_deltas_text_and_usage_map_into_request_outputs(seam):
     run(scenario())
 
 
+@pytest.mark.parametrize(
+    ("salt", "skip_reading", "expected"),
+    [("tenant-scope", False, "tenant-scope"), ("tenant-scope", True, None), (None, False, None)],
+)
+def test_generate_carries_effective_cache_scope_to_native(seam, salt, skip_reading, expected):
+    async def scenario():
+        llm = seam()
+        prompt = TokensPrompt(prompt_token_ids=PROMPT, cache_salt=salt)
+        params = delta_params(max_tokens=1, skip_reading_prefix_cache=skip_reading)
+        outputs = [out async for out in llm.generate(prompt, params, "scope-check")]
+        assert outputs[-1].finished
+        submitted, = seam.module.last.submitted
+        assert submitted.cache_scope == expected
+
+    run(scenario())
+
+
 def test_final_only_and_cumulative_output_kinds(seam):
     tokens = [10, 11, 12, 13]
 

@@ -9,6 +9,13 @@ pub fn request_id(id: &str) -> Result<(), String> {
     if id.is_empty() { Err("request_id must not be empty".into()) } else { Ok(()) }
 }
 
+pub fn cache_session(scope: Option<&str>, submission: u64) -> String {
+    match scope.filter(|s| !s.is_empty()) {
+        Some(scope) => format!("scope:{scope}"),
+        None => format!("native-{submission}"),
+    }
+}
+
 fn in_vocabulary(what: &str, index: usize, value: i64, vocab: i32) -> Result<i32, String> {
     match i32::try_from(value) {
         Ok(id) if (0..vocab).contains(&id) => Ok(id),
@@ -62,6 +69,16 @@ mod tests {
 
     const VOCAB: i32 = 100;
     const IMAGE: i32 = 90;
+
+    #[test]
+    fn cache_scope_is_stable_and_cannot_alias_a_request_local_key() {
+        assert_eq!(cache_session(Some("a"), 1), cache_session(Some("a"), 2));
+        assert_ne!(cache_session(Some("a"), 1), cache_session(Some("b"), 1));
+        let private = cache_session(None, 1);
+        assert_ne!(private, cache_session(None, 2));
+        assert_ne!(private, cache_session(Some(&private), 1));
+        assert_eq!(cache_session(Some(""), 1), private);
+    }
 
     #[test]
     fn prompts_must_be_non_empty_in_vocabulary_ids_without_the_image_placeholder() {

@@ -31,6 +31,7 @@ class SubmitPlan:
     seed: int
     stop_token_ids: list[int]
     eos_token_id: int
+    cache_scope: str | None
 
     @property
     def prompt_tokens(self) -> int:
@@ -181,4 +182,5 @@ def plan_request(request: EngineCoreRequest, *, max_model_len: int) -> SubmitPla
         seed=seed,
         stop_token_ids=[eos, *custom],
         eos_token_id=eos,
+        cache_scope=None if params.skip_reading_prefix_cache else request.cache_salt,
     )

@@ -63,6 +63,8 @@ class Engine:
         max_tokens: int,
         seed: int,
         stop_token_ids: Sequence[int],
+        *,
+        cache_scope: Optional[str] = None,
     ) -> TokenStream:
         """Queue one request. Synchronous; nothing waits for the GPU.
 
@@ -70,6 +72,9 @@ class Engine:
         end-of-sentence id. `max_tokens` is clamped to what the engine and context allow (the request then ends with
         `length`); zero is refused. Raises `ValueError` for a bad argument or a `request_id` that is still active,
         `RuntimeError` once the engine is closed.
+
+        `cache_scope` allows process-local KV reuse on exact token prefixes. Supply an opaque key scoped to
+        the caller's access. None or an empty string gives the submission its own namespace.
         """
     def cancel(self, request_id: str) -> bool:
         """Signal the live request to stop; False if the engine holds no such request."""

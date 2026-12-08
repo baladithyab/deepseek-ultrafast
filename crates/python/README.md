@@ -40,7 +40,7 @@ engine.close()                                                               # b
   `RuntimeError` for overflow or an engine that dropped the request without `done`) and `ValueError` for bad arguments.
 * One engine per process, ever: the CUDA profile is process-global, so a second `Engine(...)` raises `RuntimeError` even
   after `close()`.
-* Each request gets its own KV scope, so `cached_tokens` is `0` in this stage.
+* Pass a non-empty `cache_scope` to reuse exact-token prefixes in this process. Scope the key to the caller's access. If the key is absent or empty, the request stays isolated. This does not enable Redis, peer transfers, or KV events.
 
 ## Build
 

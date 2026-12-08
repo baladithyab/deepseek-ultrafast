@@ -98,6 +98,7 @@ class Submitted:
     max_tokens: int
     seed: int
     stop_token_ids: list[int]
+    cache_scope: str | None
 
 
 @dataclass
@@ -159,6 +160,8 @@ class FakeEngine:
         max_tokens: int,
         seed: int,
         stop_token_ids: list[int],
+        *,
+        cache_scope: str | None = None,
     ) -> FakeStream:
         if not self.running:
             raise RuntimeError("engine is closed")
@@ -170,7 +173,7 @@ class FakeEngine:
             raise ValueError("max_tokens must be at least 1")
         if request_id in self.streams:
             raise ValueError(f"duplicate request id {request_id}")
-        job = Submitted(request_id, list(token_ids), max_tokens, seed, list(stop_token_ids))
+        job = Submitted(request_id, list(token_ids), max_tokens, seed, list(stop_token_ids), cache_scope)
         stream = FakeStream(self, request_id)
         self.streams[request_id] = stream
         self.submitted.append(job)

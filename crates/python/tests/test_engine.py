@@ -59,8 +59,8 @@ def run(coro):
     return asyncio.run(coro)
 
 
-def submit(engine, request_id, tokens=HELLO, max_tokens=16, seed=7, stops=()):
-    return engine.submit(request_id, list(tokens), max_tokens, seed, list(stops))
+def submit(engine, request_id, tokens=HELLO, max_tokens=16, seed=7, stops=(), *, cache_scope=None):
+    return engine.submit(request_id, list(tokens), max_tokens, seed, list(stops), cache_scope=cache_scope)
 
 
 def terminal(events):
@@ -82,7 +82,7 @@ def test_one_request_streams_started_tokens_done_then_none(engine):
     events = run(go())
     assert events[0].kind == "started"
     assert events[0].prompt_tokens == len(HELLO)
-    assert events[0].cached_tokens == 0  # request-local scope: no cross-request reuse in stage 1
+    assert events[0].cached_tokens == 0
     assert events[0].token_ids is None and events[0].finish_reason is None
     done = terminal(events)
     assert done.finish_reason in ("stop", "length")
@@ -182,6 +182,31 @@ def test_reset_is_false_while_any_request_is_active_and_true_once_idle(engine):
         return engine.reset_prefix_cache()
 
     assert run(go()) is True
+
+
+
+def test_local_prefix_reuse_is_scope_isolated_and_reset_invalidates_it(engine):
+    prefix = [0, *HELLO * 16]
+    extended = [*prefix, CAPITAL[0]]
+
+    async def cached(request_id, prompt, scope):
+        events = await drain(submit(engine, request_id, prompt, max_tokens=1, cache_scope=scope))
+        assert events[0].prompt_tokens == len(prompt)
+        terminal(events)
+        return events[0].cached_tokens
+
+    async def go():
+        assert engine.reset_prefix_cache() is True
+        assert await cached("warm", prefix, "test-scope") == 0
+        assert await cached("other", extended, "different-scope") == 0
+        assert await cached("anonymous", extended, None) == 0
+        assert await cached("anonymous", extended, "") == 0
+        assert await cached("extend", extended, "test-scope") == len(prefix)
+        assert await cached("unrelated", CAPITAL, "test-scope") == 0
+        assert engine.reset_prefix_cache() is True
+        assert await cached("after-reset", extended, "test-scope") == 0
+
+    run(go())
 
 
 def test_requests_queue_behind_the_single_running_slot(engine):

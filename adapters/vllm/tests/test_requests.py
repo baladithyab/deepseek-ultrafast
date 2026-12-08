@@ -132,10 +132,8 @@ def test_unsupported_request_fields_are_rejected_by_name(fields, parameter):
     assert error.value.parameter == parameter
 
 
-def test_accepted_extras_do_not_block_a_request():
-    # cache_salt and session_id are accepted; stage 1 has no cross-request reuse,
-    # so a salt cannot leak anything. data_parallel_rank 0 is the only rank.
-    plan(make_request(cache_salt="tenant-a", session_id="s", data_parallel_rank=0))
+def test_session_id_is_not_a_cache_scope():
+    assert plan(make_request(session_id="s", data_parallel_rank=0)).cache_scope is None
 
 
 def test_prompt_problems():

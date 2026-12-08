@@ -27,6 +27,7 @@ def make_translator(prompt_tokens=4, max_tokens=10, stops=(EOS, CUSTOM_STOP)) ->
         seed=1,
         stop_token_ids=list(stops),
         eos_token_id=stops[0],
+        cache_scope=None,
     )
     return RequestTranslator(plan)
 
