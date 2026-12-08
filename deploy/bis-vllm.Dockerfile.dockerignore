@@ -1,0 +1,15 @@
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!LICENSE
+!README.md
+!crates/
+!crates/**
+!adapters/
+!adapters/vllm/
+!adapters/vllm/**
+**/target/
+**/__pycache__/
+**/.pytest_cache/
+**/.ruff_cache/
