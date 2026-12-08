@@ -18,7 +18,7 @@ docker buildx build --platform linux/amd64 -f deploy/bis-vllm.Dockerfile \
 
 This recipe contains pinned vLLM, the UltraFast CUDA wheel, and the shim. It does not include model weights, registry credentials, or the BIS worker. Use a native amd64 builder for the CUDA compile. To use the image in an internal BIS smoke, publish it to an approved private registry and set `bis_llm.config.custom_engine.image` to the resulting digest, `framework: vllm`, and `baseten_patches: false`.
 
-Set the worker environment `ULTRAFAST_NATIVE_ENGINE=1` and `ULTRAFAST_KV_EVENTS=1`. Pass `--no-enable-prefix-caching`, `--max-num-seqs=1`, and a matching explicit `--block-size=32` via `extra_engine_args`. Turn off Dynamo event routing for the first smoke: the test is whether the worker generates, reuses its local cache, and sends accepted KV events. See [the adapter's test instructions](../adapters/vllm/README.md#one-worker-kv-events).
+Set the worker environment `ULTRAFAST_NATIVE_ENGINE=1` and `ULTRAFAST_KV_EVENTS=1`. Pass `--max-num-seqs=1` and a matching explicit `--block-size=32` via `extra_engine_args`. The managed harness turns vLLM prefix caching on regardless of `--no-enable-prefix-caching` and rejects `engine_config` for custom engines, so the shim turns it off at startup and logs a warning. Turn off Dynamo event routing for the first smoke: the test is whether the worker generates, reuses its local cache, and sends accepted KV events. See [the adapter's test instructions](../adapters/vllm/README.md#one-worker-kv-events).
 
 ## Run with Docker
 

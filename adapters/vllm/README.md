@@ -43,7 +43,7 @@ The adapter is never imported in stock mode. If the switch is on and the extensi
 | `pipeline`, `prefill/decode context`, `data` parallel sizes | 1 |
 | expert parallel, EPLB, elastic EP, fault tolerance, DBO, external/hybrid DP LB | off |
 | `max_num_seqs` | 1 (the engine runs one request at a time; later requests queue natively) |
-| `enable_prefix_caching` | explicitly `false` |
+| `enable_prefix_caching` | set to `false` by the shim, with a warning if it was on or unset (the managed BIS harness forces it on) |
 | speculative, LoRA, KV transfer, EC transfer, watermark, diffusion configs | unset |
 | KV events | off by default; the aggregated worker can opt in to the ZMQ bridge below |
 | `client_addresses`, `client_count != 1` | not supported |

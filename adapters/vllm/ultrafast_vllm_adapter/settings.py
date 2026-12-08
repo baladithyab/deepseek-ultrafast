@@ -3,7 +3,8 @@
 The native engine is one process, one running request, `--gpus` tensor-parallel
 ranks. vLLM's own scheduler, block manager and parallelism machinery do not run
 on this path, so any vLLM setting that asks for them is rejected here, before
-any GPU work, instead of being silently ignored.
+any GPU work, instead of being silently ignored. The one exception is prefix
+caching, which `disable_prefix_caching` turns off (see there).
 """
 
 from __future__ import annotations
@@ -75,6 +76,22 @@ class NativeSettings:
     max_pending_tokens: int
 
 
+def disable_prefix_caching(vllm_config: VllmConfig) -> bool | None:
+    """Turn vLLM's prefix caching off and return the value it had.
+
+    There is no vLLM block cache on this path: reuse is the native engine's,
+    scoped by `cache_salt`, so vLLM must not advertise its own. A deployment
+    cannot always turn it off: the managed BIS vLLM harness defaults
+    `enable_prefix_caching` to true in its structured engine config, which wins
+    over `--no-enable-prefix-caching`, and rejects `engine_config` for custom
+    engines. Normalizing here keeps every later reader on the truthful value.
+    """
+    cache_config = vllm_config.cache_config
+    previous = cache_config.enable_prefix_caching
+    cache_config.enable_prefix_caching = False
+    return previous
+
+
 def validate_topology(
     vllm_config: VllmConfig,
     *,
@@ -108,12 +125,6 @@ def validate_topology(
         problems.append(
             f"scheduler_config.max_num_seqs must be 1 (the engine runs one request "
             f"at a time), got {scheduler.max_num_seqs}"
-        )
-
-    if vllm_config.cache_config.enable_prefix_caching is not False:
-        problems.append(
-            "cache_config.enable_prefix_caching must be explicitly false: there is "
-            "no vLLM block cache on this path"
         )
 
     for name in _CONFIGS_MUST_BE_UNSET:

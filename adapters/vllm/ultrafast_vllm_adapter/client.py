@@ -59,6 +59,7 @@ from ultrafast_vllm_adapter.native import Engine, TokenStream, load_engine_class
 from ultrafast_vllm_adapter.requests import SubmitPlan, plan_request
 from ultrafast_vllm_adapter.settings import (
     NativeSettings,
+    disable_prefix_caching,
     kv_events_enabled,
     resolve_settings,
     validate_topology,
@@ -517,6 +518,14 @@ def create_engine_core_client(
 
     Raises on any failure; the caller must not fall back to stock vLLM.
     """
+    previous = disable_prefix_caching(vllm_config)
+    if previous is not False:
+        logger.warning(
+            "cache_config.enable_prefix_caching was %s; set it to False. vLLM's block "
+            "cache does not run on this path: reuse is the native engine's, scoped "
+            "by cache_salt",
+            previous,
+        )
     validate_topology(
         vllm_config,
         client_addresses=client_addresses,

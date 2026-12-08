@@ -11,6 +11,7 @@ require_vllm()
 from ultrafast_vllm_adapter.errors import UltraFastConfigError  # noqa: E402
 from ultrafast_vllm_adapter.settings import (  # noqa: E402
     SPECULATIVE_HEADROOM_TOKENS,
+    disable_prefix_caching,
     resolve_settings,
     validate_topology,
 )
@@ -39,8 +40,6 @@ def test_the_expected_topology_is_accepted(vllm_config):
         ("parallel_config", "enable_elastic_ep", True, "enable_elastic_ep must be off"),
         ("parallel_config", "enable_fault_tolerance", True, "enable_fault_tolerance"),
         ("scheduler_config", "max_num_seqs", 4, "max_num_seqs must be 1"),
-        ("cache_config", "enable_prefix_caching", True, "enable_prefix_caching"),
-        ("cache_config", "enable_prefix_caching", None, "enable_prefix_caching"),
         ("", "speculative_config", object(), "speculative_config must be unset"),
         ("", "lora_config", object(), "lora_config must be unset"),
         ("", "kv_transfer_config", object(), "kv_transfer_config must be unset"),
@@ -52,6 +51,14 @@ def test_each_incompatible_setting_is_named(vllm_config, monkeypatch, target, at
     monkeypatch.setattr(owner, attribute, value)
     with pytest.raises(UltraFastConfigError, match=message):
         validate(vllm_config)
+
+
+@pytest.mark.parametrize("value", [True, None, False])
+def test_prefix_caching_is_turned_off_and_its_old_value_returned(vllm_config, monkeypatch, value):
+    monkeypatch.setattr(vllm_config.cache_config, "enable_prefix_caching", value)
+    assert disable_prefix_caching(vllm_config) is value
+    assert vllm_config.cache_config.enable_prefix_caching is False
+    validate(vllm_config)
 
 
 def test_kv_events_are_rejected_only_when_enabled(vllm_config, monkeypatch):

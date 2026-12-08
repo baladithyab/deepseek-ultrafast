@@ -199,6 +199,21 @@ def test_generate_carries_effective_cache_scope_to_native(seam, salt, skip_readi
     run(scenario())
 
 
+def test_harness_prefix_caching_is_turned_off_and_requests_still_scope(seam):
+    """BIS's harness forces `enable_prefix_caching=True`; startup must not fail on it."""
+
+    async def scenario():
+        llm = seam(enable_prefix_caching=True)
+        assert llm.vllm_config.cache_config.enable_prefix_caching is False
+        prompt = TokensPrompt(prompt_token_ids=PROMPT, cache_salt="tenant-scope")
+        outputs = [out async for out in llm.generate(prompt, delta_params(max_tokens=1), "pc-on")]
+        assert outputs[-1].finished
+        submitted, = seam.module.last.submitted
+        assert submitted.cache_scope == "tenant-scope"
+
+    run(scenario())
+
+
 def test_final_only_and_cumulative_output_kinds(seam):
     tokens = [10, 11, 12, 13]
 
