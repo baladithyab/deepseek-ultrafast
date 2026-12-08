@@ -28,7 +28,7 @@ abi3 = ["pyo3/abi3-py311"]
 pyo3 = "0.27"
 pyo3-async-runtimes = { version = "0.27", features = ["tokio-runtime"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
-deepseek-ultrafast-server = { path = "../server", optional = true }
+deepseek-ultrafast-server = { path = "../server", default-features = false, features = ["gpu"], optional = true }
 deepseek-ultrafast-kv-transfer = { path = "../kv-transfer", default-features = false, optional = true }
 deepseek-ultrafast-model = { path = "../model", optional = true }
 

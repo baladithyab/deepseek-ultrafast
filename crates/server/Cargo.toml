@@ -4,8 +4,9 @@ edition.workspace = true
 version.workspace = true
 
 [features]
-default = ["gpu"]
-gpu = ["dep:deepseek-ultrafast-cuda", "dep:deepseek-ultrafast-engine", "deepseek-ultrafast-kv-transfer/rdma"]
+default = ["gpu", "rdma"]
+gpu = ["dep:deepseek-ultrafast-cuda", "dep:deepseek-ultrafast-engine"]
+rdma = ["deepseek-ultrafast-kv-transfer/rdma"]
 
 [[bin]]
 name = "serve"

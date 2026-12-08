@@ -7,7 +7,7 @@ ARG TARGETARCH
 RUN test "$TARGETARCH" = amd64 && command -v nvcc && \
     apt-get update && apt-get install -y --no-install-recommends \
         build-essential ca-certificates clang-18 cmake curl git libclang-18-dev \
-        libibverbs-dev libopencv-dev librdmacm-dev pkg-config && \
+        libopencv-dev pkg-config && \
     rm -rf /var/lib/apt/lists/*
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo \
     CLANG_PATH=/usr/bin/clang-18 LIBCLANG_PATH=/usr/lib/llvm-18/lib \
@@ -29,7 +29,7 @@ RUN --mount=type=cache,target=/opt/cargo/registry \
 FROM ${VLLM_IMAGE}
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ibverbs-providers libibverbs1 libopencv-imgcodecs406 libopencv-imgproc406 librdmacm1 && \
+        libopencv-imgcodecs406 libopencv-imgproc406 && \
     rm -rf /var/lib/apt/lists/*
 COPY LICENSE README.md /usr/share/doc/deepseek-ultrafast/
 RUN --mount=type=bind,from=wheels,source=/wheels,target=/wheels,readonly \

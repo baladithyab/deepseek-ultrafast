@@ -44,16 +44,16 @@ engine.close()                                                               # b
 
 ## Build
 
-`gpu` (the default) pulls in the real engine and needs **Linux with the CUDA 13 toolkit**; there is no stand-in. Build
-requirements are the engine's own (`deploy/Dockerfile`, build stage): `nvcc`, `DSUF_SM=sm_100a` (B200), `build-essential
-pkg-config cmake clang-18 libclang-18-dev libibverbs-dev librdmacm-dev libopencv-dev` with `CLANG_PATH` and
-`LIBCLANG_PATH` set, the toolchain in `rust-toolchain.toml`, Python >= 3.11 and `maturin >= 1.9.4`. At run time the
-loading process needs the CUDA driver, `libibverbs1 ibverbs-providers librdmacm1`, cuDNN 9 for CUDA 13 and the OpenCV
-imgcodecs/imgproc libraries. The extension links OpenCV and ibverbs dynamically, so it is not manylinux-compliant:
+`gpu` (the default) builds the real engine and needs **Linux with the CUDA 13 toolkit**. Build dependencies are
+`nvcc`, `DSUF_SM=sm_100a` (B200), `build-essential pkg-config cmake clang-18 libclang-18-dev libopencv-dev`,
+`CLANG_PATH` and `LIBCLANG_PATH`, the toolchain in `rust-toolchain.toml`, Python >= 3.11 and `maturin >= 1.9.4`.
+At run time install the CUDA driver, cuDNN 9 for CUDA 13 and the OpenCV imgcodecs/imgproc libraries. The Python engine
+only uses local KV, so the wheel does not link the native UCX transport. The standalone server still builds with
+RDMA support by default. The wheel links system OpenCV and is not manylinux-compliant:
 
 ```sh
 cd crates/python
-DSUF_SM=sm_100a maturin build --release --compatibility linux --locked -o dist   # expected cp311-abi3 linux wheel; not run: needs CUDA 13
+DSUF_SM=sm_100a maturin build --release --compatibility linux --locked -o dist
 ```
 
 `pyproject.toml` turns on `extension-module` and `abi3` (stable ABI, one wheel for CPython 3.11 to 3.14, the vLLM pin's
