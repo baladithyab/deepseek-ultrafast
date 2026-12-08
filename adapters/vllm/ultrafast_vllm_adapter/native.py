@@ -23,6 +23,11 @@ FINISH_CANCELLED = "cancelled"
 
 NATIVE_MODULE = "ultrafast_native"
 
+# `Engine.cache_snapshot_inventory`: (generation, reset epoch, one entry per
+# advertised scope as (raw cache scope, revision, prompt token IDs)). Tokens are
+# `None` only for an entry whose revision is at or before the `after` cursor.
+SnapshotInventory = tuple[int, int, list[tuple[str, int, list[int] | None]]]
+
 
 class TokenEvent(Protocol):
     """One event of a request stream. Fields not named for a kind are `None`."""
@@ -71,6 +76,8 @@ class Engine(Protocol):
         max_tokens: int,
         seed: int,
         stop_token_ids: list[int],
+        *,
+        cache_scope: str | None = None,
     ) -> TokenStream:
         """Queue one request. `seed` is an unsigned 64-bit integer."""
 
@@ -82,6 +89,12 @@ class Engine(Protocol):
 
     def reset_prefix_cache(self) -> bool:
         """`False` if busy; `True` only after the local store was cleared."""
+
+    def cache_snapshot_inventory(self, after: int | None = None) -> SnapshotInventory | None:
+        """Advertised scoped snapshots, metadata only; `None` iff `after` is the generation.
+
+        Blocking but short; raises `RuntimeError` once the engine is closed.
+        """
 
     def close(self) -> None:
         """Stop the runtime and release the GPUs; joins every rank thread."""

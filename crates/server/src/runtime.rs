@@ -46,7 +46,7 @@ pub use crate::generation::{Event, Finish, Job, JobSender};
 
 use crate::{chat, engine, peer};
 use anyhow::{Context, Result, anyhow};
-use deepseek_ultrafast_kv_transfer::PeerCache;
+use deepseek_ultrafast_kv_transfer::{Inventory, PeerCache};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -205,6 +205,14 @@ impl EngineRuntime {
     pub fn reset_local_prefix_cache(&self) -> Result<()> {
         let cache = self.peer.as_ref().context("engine runtime is stopped")?;
         self.rt.block_on(cache.clear_local())
+    }
+
+    /// Metadata of the caller-scoped snapshots the local cache can serve, or `None` when generation `after` is still
+    /// current; see [`PeerCache::snapshot_inventory`]. Fails in peer KV mode and once the runtime is stopped. Call
+    /// outside a Tokio runtime.
+    pub fn cache_snapshot_inventory(&self, after: Option<u64>) -> Result<Option<Inventory>> {
+        let cache = self.peer.as_ref().context("engine runtime is stopped")?;
+        self.rt.block_on(cache.snapshot_inventory(after))
     }
 
     fn teardown(&mut self) -> Result<()> {

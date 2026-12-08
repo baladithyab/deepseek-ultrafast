@@ -2,6 +2,7 @@ mod address;
 mod align;
 mod directory;
 mod encoding;
+mod inventory;
 mod rdma;
 mod snapshot;
 #[cfg(test)]
@@ -10,6 +11,7 @@ pub use address::{DEFAULT_KV_PORT, kv_address};
 pub use align::{Aligned, TokenText, align};
 pub use directory::{DEFAULT_DIRECTORY_PREFIX, DEFAULT_REDIS_URL, Revision};
 pub use encoding::{Encoding, Segment};
+pub use inventory::{CACHE_SCOPE_PREFIX, Inventory, InventoryEntry, scoped_session, session_scope};
 pub use rdma::{RdmaRequired, check_rdma, is_rdma_required};
 pub use snapshot::{ImageSpan, MAX_IMAGES, Manifest, Prompt, SAVED_TAIL, Snapshot, TAIL_READ, TokenMatch, VERSION, digest, image_prefix, payload_digest};
 
@@ -17,6 +19,7 @@ use anyhow::{Result, ensure};
 use deepseek_ultrafast_logging::{Event as LogEvent, EvictionReason};
 use directory::Onboarded;
 use futures::StreamExt;
+use inventory::Advert;
 use rdma::{DataPlane, Staged};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -102,6 +105,8 @@ struct Entry {
     used: u64,
     last_used: Instant,
     session_id: Option<Arc<str>>,
+    /// Present only for a snapshot the local inventory advertises.
+    advert: Option<Advert>,
 }
 impl Entry {
     #[cfg(test)]
@@ -124,6 +129,10 @@ impl Entry {
     fn bytes(&self) -> usize {
         self.stored.snapshot.manifest.bytes
             + self.checkpoint.as_ref().map_or(0, |s| s.snapshot.manifest.bytes)
+    }
+    /// What this entry advertises: its advert and the input tokens of its stored snapshot.
+    fn advertised(&self) -> Option<(&Advert, &[i32])> {
+        self.advert.as_ref().map(|advert| (advert, &self.stored.snapshot.manifest.tokens[..advert.input_tokens]))
     }
     fn checkpoint_for(&self, next: &Manifest, input_tokens: usize) -> Option<Arc<Stored>> {
         if input_tokens == next.tokens.len() { return None; }
@@ -150,13 +159,27 @@ struct State {
     leases: HashMap<Uuid, Lease>,
     clock: u64,
     evictions: Vec<LogEvent>,
+    /// Inventory generation: advances whenever an advertised entry comes or goes, and on reset.
+    generation: u64,
+    reset_epoch: u64,
 }
 impl State {
     fn remove(&mut self, key: &str, reason: EvictionReason) {
-        if let Some(entry) = self.entries.remove(key)
-            && let Some(session_id) = entry.session_id {
-            self.evictions.push(LogEvent::KvEvicted { session_id, reason, idle_age_ms: deepseek_ultrafast_logging::ms(entry.last_used.elapsed()) });
+        if let Some(entry) = self.entries.remove(key) {
+            if entry.advert.is_some() {
+                self.generation += 1;
+            }
+            if let Some(session_id) = entry.session_id {
+                self.evictions.push(LogEvent::KvEvicted { session_id, reason, idle_age_ms: deepseek_ultrafast_logging::ms(entry.last_used.elapsed()) });
+            }
         }
+    }
+    /// Drops every resident entry.
+    fn clear(&mut self) {
+        if self.entries.values().any(|e| e.advert.is_some()) {
+            self.generation += 1;
+        }
+        self.entries.clear();
     }
     fn take_evictions(&mut self) -> Vec<LogEvent> { std::mem::take(&mut self.evictions) }
     fn expire(&mut self) {
@@ -164,7 +187,7 @@ impl State {
     }
     fn epoch(&mut self, epoch: Uuid) {
         if self.epoch != Some(epoch) {
-            self.entries.clear();
+            self.clear();
             self.epoch = Some(epoch);
         }
     }
@@ -182,12 +205,22 @@ impl State {
     #[cfg(test)]
     fn install(&mut self, key: String, revision: Revision, stored: Arc<Stored>, budget: usize,
                predecessor: Option<(Revision, usize)>) {
-        self.install_named(key, revision, stored, budget, predecessor, None);
+        self.install_named(key, revision, stored, budget, predecessor, None, None);
     }
+    #[allow(clippy::too_many_arguments, reason = "the single install step of every publication, called in two places")]
     fn install_named(&mut self, key: String, revision: Revision, stored: Arc<Stored>, budget: usize,
-                     predecessor: Option<(Revision, usize)>, session_id: Option<Arc<str>>) {
+                     predecessor: Option<(Revision, usize)>, session_id: Option<Arc<str>>, advert: Option<Advert>) {
         self.epoch(revision.epoch);
-        let checkpoint = self.entries.remove(&key)
+        let previous = self.entries.remove(&key);
+        // A replacement that advertises the same input as its predecessor (a request's completion after its prefill)
+        // keeps the predecessor's revision: nothing advertised changed.
+        let previous_advert = previous.as_ref().and_then(Entry::advertised);
+        let kept = previous_advert
+            .zip(advert.as_ref())
+            .filter(|((_, old), new)| *old == &stored.snapshot.manifest.tokens[..new.input_tokens])
+            .map(|((old, _), _)| old.revision);
+        let changes_advert = kept.is_none() && (previous_advert.is_some() || advert.is_some());
+        let checkpoint = previous
             .filter(|e| Some(e.revision) == predecessor.map(|(revision, _)| revision))
             .and_then(|e| e.checkpoint_for(&stored.snapshot.manifest, predecessor.unwrap().1))
             .filter(|s| s.snapshot.manifest.bytes.checked_add(stored.snapshot.manifest.bytes)
@@ -208,6 +241,10 @@ impl State {
             self.remove(&victim, EvictionReason::Lru);
         }
         self.clock += 1;
+        if changes_advert {
+            self.generation += 1;
+        }
+        let advert = advert.map(|advert| Advert { revision: kept.unwrap_or(self.generation), ..advert });
         self.entries.insert(
             key,
             Entry {
@@ -217,6 +254,7 @@ impl State {
                 used: self.clock,
                 last_used: Instant::now(),
                 session_id,
+                advert,
             },
         );
     }
@@ -274,6 +312,25 @@ impl State {
                 Reply::Closed
             }
         }
+    }
+    /// The advertised entries; `None` when generation `after` is current. A cursor newer than the current generation
+    /// was never handed out, so it gets the full inventory.
+    fn inventory(&self, after: Option<u64>) -> Option<Inventory> {
+        let seen = after.filter(|&after| after <= self.generation);
+        if seen == Some(self.generation) {
+            return None;
+        }
+        let mut entries: Vec<InventoryEntry> = self
+            .entries
+            .values()
+            .filter_map(|e| {
+                let (advert, tokens) = e.advertised()?;
+                let tokens = seen.is_none_or(|seen| advert.revision > seen).then(|| tokens.to_vec());
+                Some(InventoryEntry { scope: advert.scope.clone(), revision: advert.revision, tokens })
+            })
+            .collect();
+        entries.sort_unstable_by_key(|e| e.revision);
+        Some(Inventory { generation: self.generation, reset_epoch: self.reset_epoch, entries })
     }
 }
 
@@ -904,8 +961,13 @@ impl PeerCache {
         );
         let outcome = match self.claim(&key, revision).await {
             Ok(next) => {
+                // Only the local backend keeps an inventory; a peer cache is advertised through its directory.
+                let advert = match &self.backend {
+                    Backend::Local(_) => Advert::of(session, &stored.snapshot.manifest, input_tokens),
+                    Backend::Peer(_) => None,
+                };
                 state.install_named(key, next, stored, self.config.max_bytes,
-                    input_tokens.map(|input| (revision, input)), session_id);
+                    input_tokens.map(|input| (revision, input)), session_id, advert);
                 Ok(next)
             }
             Err(error) => {
@@ -934,8 +996,22 @@ impl PeerCache {
         ensure!(state.watching, "{}", self.backend.closed());
         let mut ledger = local.ledger();
         *ledger = Ledger::new(ledger.capacity);
+        let generation = state.generation;
         state.epoch(ledger.epoch);
+        // A reset changes the inventory even when it held nothing, and counts once however much it dropped.
+        state.generation = generation + 1;
+        state.reset_epoch += 1;
         Ok(())
+    }
+    /// Metadata of the snapshots this local cache advertises (see [`Inventory`]), or `None` when generation `after`
+    /// is still current. Only a resident snapshot of a [`scoped_session`] that holds no images, restores from token 0
+    /// and was published with its input boundary is advertised, with its input tokens only; the input checkpoint
+    /// an entry may keep is not. Tokens are copied only for entries newer than `after`.
+    pub async fn snapshot_inventory(&self, after: Option<u64>) -> Result<Option<Inventory>> {
+        ensure!(matches!(self.backend, Backend::Local(_)), "a snapshot inventory is only kept in local cache mode");
+        let state = self.state.lock().await;
+        ensure!(state.watching, "{}", self.backend.closed());
+        Ok(state.inventory(after))
     }
 
     pub async fn shutdown(&self) {
@@ -948,7 +1024,7 @@ impl PeerCache {
         {
             let mut state = self.state.lock().await;
             state.watching = false;
-            state.entries.clear();
+            state.clear();
             state.leases.clear();
             if let Backend::Local(local) = &self.backend {
                 local.ledger().records.clear();

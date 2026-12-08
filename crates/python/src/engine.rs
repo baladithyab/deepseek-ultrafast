@@ -11,11 +11,13 @@
 //! * `submit`: check the id, queue the job, insert the slot;
 //! * `reset_prefix_cache`: check that no slot is live, clear the cache. No job can be queued in between, and a job
 //!   queued earlier holds a live slot until the engine drops it;
+//! * `cache_snapshot_inventory`: read the cache's inventory, so it never interleaves with a reset;
 //! * `close`: close the registry (refuses new ids, cancels live requests) and take the runtime out.
 //!
 //! The GIL is released before the lock is taken and for the whole of start-up and shutdown, so a slow call never holds
 //! up other Python threads. No call waits on a rank while holding the lock: `submit` only pushes onto the engine's
-//! queue, and `reset_prefix_cache` blocks on a host-memory clear, during which new submissions wait.
+//! queue, `reset_prefix_cache` blocks on a host-memory clear and `cache_snapshot_inventory` on a host-memory read,
+//! during which new submissions wait.
 //!
 //! An `Engine` dropped without `close()` runs the same shutdown (and says so on stderr) rather than leave the runtime
 //! and its GPUs without an owner.
@@ -39,6 +41,7 @@ use deepseek_ultrafast_server::request_log::Trace;
 use deepseek_ultrafast_server::runtime::{EngineArgs, EngineRuntime, Job};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::{PyString, PyTuple};
 
 use crate::relay::{AdmitError, EventSource, FinishReason, Overflow, Recv, Registry, Relay, Slot, StreamEvent};
 use crate::request;
@@ -248,6 +251,30 @@ impl Engine {
                 .map_err(|error| PyRuntimeError::new_err(format!("prefix cache reset failed: {error:#}")))?;
             Ok(true)
         })
+    }
+
+    /// Metadata of the caller-scoped snapshots the local KV cache can serve, for publishing cache events; `None` when
+    /// generation `after` is still current. See `ultrafast_native.pyi` for the tuple. Raises `RuntimeError` once the
+    /// engine is closed. Holds no payload: token ids are copied only for entries newer than `after`.
+    #[pyo3(signature = (after=None))]
+    fn cache_snapshot_inventory<'py>(&self, py: Python<'py>, after: Option<u64>) -> PyResult<Option<Bound<'py, PyTuple>>> {
+        let inventory = py.detach(|| {
+            let inner = lock(&self.inner);
+            let runtime = inner.runtime.as_ref().ok_or_else(closed)?;
+            runtime
+                .cache_snapshot_inventory(after)
+                .map_err(|error| PyRuntimeError::new_err(format!("cache inventory failed: {error:#}")))
+        })?;
+        inventory
+            .map(|inventory| {
+                let entries: Vec<_> = inventory
+                    .entries
+                    .into_iter()
+                    .map(|entry| (PyString::new(py, &entry.scope), entry.revision, entry.tokens))
+                    .collect();
+                (inventory.generation, inventory.reset_epoch, entries).into_pyobject(py)
+            })
+            .transpose()
     }
 
     /// Cancels every live request, refuses new ones, waits for the runtime to drain and exit, and releases the GPUs.

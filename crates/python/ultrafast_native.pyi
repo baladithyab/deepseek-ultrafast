@@ -83,6 +83,23 @@ class Engine:
     def reset_prefix_cache(self) -> bool:
         """False, changing nothing, while any request is active (queued, running or being released); True only after
         the local cache was actually cleared. Raises `RuntimeError` if the clear fails or the engine is closed."""
+    def cache_snapshot_inventory(
+        self, after: Optional[int] = None
+    ) -> Optional[tuple[int, int, list[tuple[str, int, Optional[list[int]]]]]]:
+        """Metadata of the snapshots the local KV cache can serve to a `cache_scope`: (generation, reset epoch, entries).
+
+        Returns None exactly when `after` equals the current generation. The generation never goes back and
+        advances whenever the advertised entries change (one is installed, replaced by different tokens, evicted or
+        fenced) and once per successful `reset_prefix_cache()`; the reset epoch counts those resets. `after` greater
+        than the generation was never handed out and gets the full inventory.
+
+        One entry per advertised scope, oldest first: (the `cache_scope` exactly as submitted, revision, token ids).
+        The revision is the generation the entry's tokens were installed at; a replacement with the same tokens (a
+        request's completion after its prefill) keeps it. The token ids are the published request's prompt only, never
+        generated tokens, and are None when the entry's revision is at or below `after`. Only a non-empty scope's
+        text-only snapshot that restores from token 0 is advertised; a request-local submission never is. Holds no
+        payload. Raises `RuntimeError` once the engine is closed.
+        """
     def close(self) -> None:
         """Cancel live requests, refuse new ones, wait for the runtime to drain and exit and release the GPUs.
 

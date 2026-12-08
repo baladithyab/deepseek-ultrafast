@@ -209,6 +209,71 @@ def test_local_prefix_reuse_is_scope_isolated_and_reset_invalidates_it(engine):
     run(go())
 
 
+@pytest.mark.skipif(os.environ.get("ULTRAFAST_KV_EVENTS") != "1", reason="requires the vLLM adapter and ZeroMQ")
+def test_one_worker_publishes_the_prefix_it_can_restore_then_removes_it(engine):
+    import msgspec
+    import zmq
+    from ultrafast_vllm_adapter.kv_events import SnapshotEventBridge
+    from vllm.config import KVEventsConfig
+
+    block_size = 32
+    prefix = [0, *HELLO * 16]
+    extended = [*prefix, CAPITAL[0]]
+    unrelated = CAPITAL * 13
+    scope = "wire-smoke"
+    endpoint = "inproc://ultrafast-native-kv-smoke"
+    context = zmq.Context.instance()
+    assert engine.reset_prefix_cache() is True
+
+    def cached(request_id, prompt, cache_scope):
+        events = run(drain(submit(engine, request_id, prompt, max_tokens=1, cache_scope=cache_scope)))
+        assert events[0].prompt_tokens == len(prompt)
+        terminal(events)
+        return events[0].cached_tokens
+
+    with context.socket(zmq.SUB) as subscriber:
+        subscriber.setsockopt(zmq.SUBSCRIBE, b"")
+        subscriber.connect(endpoint)
+        config = KVEventsConfig(enable_kv_cache_events=True, publisher="zmq", endpoint=endpoint)
+        bridge = SnapshotEventBridge(engine, config, block_size)
+        sequence = -1
+
+        def wait_for_event(kind, predicate=lambda event: True):
+            nonlocal sequence
+            deadline = time.monotonic() + WAIT
+            while subscriber.poll(max(0, int((deadline - time.monotonic()) * 1000))):
+                _, seq, payload = subscriber.recv_multipart()
+                next_sequence = int.from_bytes(seq, "big")
+                assert next_sequence > sequence
+                sequence = next_sequence
+                _, events, rank = msgspec.msgpack.decode(payload)
+                assert rank == 0
+                for event in events:
+                    if event["type"] == kind and predicate(event):
+                        return event
+            pytest.fail(f"no {kind} event matched on the worker's ZMQ stream")
+
+        try:
+            assert cached("wire-cold", prefix, scope) == 0
+            stored = wait_for_event("BlockStored", lambda event: event.get("cache_salt") == scope)
+            assert stored["block_size"] == block_size
+            assert stored["token_ids"] == prefix[: 2 * block_size]
+            assert stored["medium"] == "CPU_TIER1"
+            assert len(stored["block_hashes"]) == 2
+            assert cached("wire-warm", extended, scope) == len(prefix)
+            assert cached("wire-boundary", prefix[:64], scope) == 63
+            assert cached("wire-other", extended, "other-wire-scope") == 0
+            assert cached("wire-replace", unrelated, scope) == 0
+            wait_for_event(
+                "BlockRemoved", lambda event: event["block_hashes"] == stored["block_hashes"]
+            )
+            assert engine.reset_prefix_cache() is True
+            wait_for_event("AllBlocksCleared")
+            assert cached("wire-after-reset", extended, scope) == 0
+        finally:
+            bridge.close()
+
+
 def test_requests_queue_behind_the_single_running_slot(engine):
     async def go():
         streams = [submit(engine, f"q{i}", max_tokens=12) for i in range(3)]

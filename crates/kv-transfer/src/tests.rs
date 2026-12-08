@@ -86,7 +86,7 @@ fn entries_serve_identical_images_and_stop_at_a_changed_one() {
     let entry = Entry {
         stored: stored(full, vec![a]),
         checkpoint: Some(stored(prompt.clone(), vec![a])),
-        revision: revision(1), used: 0, last_used: Instant::now(), session_id: None,
+        revision: revision(1), used: 0, last_used: Instant::now(), session_id: None, advert: None,
     };
     let next = full_with(&entry, &[9, IM, IM, IM, 5, 6]);
     let b = span(10, 3, 2);
@@ -106,7 +106,7 @@ fn entries_serve_identical_images_and_stop_at_a_changed_one() {
     let front = span(0, 3, 1);
     let entry = Entry {
         stored: stored(lead.clone(), vec![front]), checkpoint: None,
-        revision: revision(1), used: 0, last_used: Instant::now(), session_id: None,
+        revision: revision(1), used: 0, last_used: Instant::now(), session_id: None, advert: None,
     };
     let later = |images: Vec<snapshot::ImageSpan>| {
         let mut m = stored(lead.clone(), images).snapshot.manifest.clone();
@@ -120,7 +120,7 @@ fn entries_serve_identical_images_and_stop_at_a_changed_one() {
     let other = span(0, 3, 9);
     let entry = Entry {
         stored: stored(lead.clone(), vec![other]), checkpoint: Some(stored(lead.clone(), vec![front])),
-        revision: revision(1), used: 0, last_used: Instant::now(), session_id: None,
+        revision: revision(1), used: 0, last_used: Instant::now(), session_id: None, advert: None,
     };
     let selected = entry.select(Prompt::new(&lead, &[front], TokenMatch::Exact)).expect("the checkpoint's pixels");
     assert!(Arc::ptr_eq(selected, entry.checkpoint.as_ref().unwrap()));
@@ -386,7 +386,7 @@ fn ledger_is_bounded_and_never_forgets_resident_sessions() {
     let live = ledger.lookup("live", &resident);
     resident.insert("live".to_string(), Entry {
         stored: image(1), checkpoint: None, revision: live, used: 0,
-        last_used: Instant::now(), session_id: None,
+        last_used: Instant::now(), session_id: None, advert: None,
     });
     let first = ledger.lookup("x1", &resident);
     for key in ["x2", "x3", "x4", "x5"] {
@@ -404,4 +404,140 @@ fn ledger_is_bounded_and_never_forgets_resident_sessions() {
     assert!(ledger.claim("x1", again).is_err());
     assert!(ledger.claim("live", Revision { epoch: Uuid::new_v4(), ..live }).is_err());
     assert!(ledger.claim("live", live).is_ok());
+}
+
+// Local inventory, read only through the public cache API.
+
+async fn inventory(cache: &PeerCache, after: Option<u64>) -> Option<Inventory> {
+    cache.snapshot_inventory(after).await.unwrap()
+}
+fn listed(generation: u64, reset_epoch: u64, entries: &[(&str, u64, Option<&[i32]>)]) -> Option<Inventory> {
+    let entries = entries
+        .iter()
+        .map(|&(scope, revision, tokens)| InventoryEntry { scope: scope.into(), revision, tokens: tokens.map(<[i32]>::to_vec) })
+        .collect();
+    Some(Inventory { generation, reset_epoch, entries })
+}
+/// Observes the session's revision, then publishes `tokens`, of which the first `input` were the request's input.
+async fn publish_input(cache: &PeerCache, session: &str, tokens: &[i32], input: usize, byte: u8) -> Revision {
+    let observed = cache.lookup(session, Prompt::text(&[0])).await.unwrap();
+    cache.publish_with_input(session, observed.revision, snap(tokens, byte), input).await.unwrap()
+}
+fn roomy_cache() -> PeerCache {
+    PeerCache::start_local(Config { max_bytes: 64, ..local_config() }).unwrap()
+}
+
+#[tokio::test]
+async fn local_inventory_lists_published_scopes_with_their_input_tokens_only() {
+    let cache = roomy_cache();
+    assert_eq!(inventory(&cache, None).await, listed(0, 0, &[]));
+    assert_eq!(inventory(&cache, Some(0)).await, None, "unchanged");
+    // Observing a revision is not a publication.
+    let a = scoped_session("tenant-a");
+    let observed = cache.lookup(&a, Prompt::text(&[1, 2, 3])).await.unwrap();
+    assert_eq!(inventory(&cache, Some(0)).await, None);
+    // Neither is a publication that fails, whether invalid or against a revision it never observed.
+    let foreign = Arc::new(Snapshot::new("other".into(), vec![1, 2], 0, [0, 2, 2], vec![8], vec![0; 8].into()));
+    assert!(cache.publish_with_input(&a, observed.revision, foreign, 2).await.is_err());
+    let invented = Revision { sequence: observed.revision.sequence + 100, ..observed.revision };
+    assert!(cache.publish_with_input(&a, invented, snap(&[1, 2], 1), 2).await.is_err());
+    assert_eq!(inventory(&cache, Some(0)).await, None);
+
+    // The generated suffix (token 4) is never advertised.
+    cache.publish_with_input(&a, observed.revision, snap(&[1, 2, 3, 4], 1), 3).await.unwrap();
+    let first = listed(1, 0, &[("tenant-a", 1, Some(&[1, 2, 3]))]);
+    assert_eq!(inventory(&cache, Some(0)).await, first);
+    assert_eq!(inventory(&cache, None).await, first);
+    assert_eq!(inventory(&cache, Some(1)).await, None);
+
+    // Request-local and other unscoped sessions, vision and snapshots that cannot restore from token 0 are resident
+    // but never listed, and do not advance the generation.
+    publish_input(&cache, "native-1", &[1, 2, 3], 3, 2).await;
+    publish_input(&cache, "plain-session", &[1, 2, 3], 3, 2).await;
+    let vision = scoped_session("tenant-v");
+    let observed = cache.lookup(&vision, Prompt::text(&[0])).await.unwrap().revision;
+    let span = ImageSpan { start: 1, end: 3, height: 1, width: 1, digest: [7; 32] };
+    let image = Arc::new(Snapshot::encoded("p".into(), vec![1, 5, 5, 3], vec![span], 0, [0, 4, 4], vec![Segment::raw(8)], vec![3; 8].into()));
+    cache.publish_with_input(&vision, observed, image, 4).await.unwrap();
+    let tail = scoped_session("tenant-t");
+    let observed = cache.lookup(&tail, Prompt::text(&[0])).await.unwrap().revision;
+    let floor = Arc::new(Snapshot::new("p".into(), vec![1, 2, 3], 1, [0, 3, 3], vec![8], vec![4; 8].into()));
+    cache.publish_with_input(&tail, observed, floor, 3).await.unwrap();
+    assert_eq!(cache.state.lock().await.entries.len(), 5);
+    // Reusing a listed snapshot only refreshes its LRU position.
+    assert!(cache.lookup(&a, Prompt::text(&[1, 2, 3, 9])).await.unwrap().is_local());
+    assert_eq!(inventory(&cache, Some(1)).await, None);
+
+    // A second scope arrives; the first, already seen, comes without its tokens.
+    publish_input(&cache, &scoped_session("tenant-b"), &[7, 8], 2, 5).await;
+    assert_eq!(inventory(&cache, Some(1)).await, listed(2, 0, &[("tenant-a", 1, None), ("tenant-b", 2, Some(&[7, 8]))]));
+    assert_eq!(
+        inventory(&cache, Some(0)).await,
+        listed(2, 0, &[("tenant-a", 1, Some(&[1, 2, 3])), ("tenant-b", 2, Some(&[7, 8]))])
+    );
+    // A cursor that was never handed out gets everything.
+    assert_eq!(inventory(&cache, Some(99)).await, inventory(&cache, None).await);
+}
+
+#[tokio::test]
+async fn local_inventory_follows_replacement_eviction_and_fenced_publications() {
+    let cache = local_cache(); // the budget holds two snapshots
+    let (a, b) = (scoped_session("a"), scoped_session("b"));
+    let a1 = publish_input(&cache, &a, &[1, 2], 2, 1).await;
+    publish_input(&cache, &b, &[3, 4], 2, 2).await;
+    assert_eq!(inventory(&cache, None).await, listed(2, 0, &[("a", 1, Some(&[1, 2])), ("b", 2, Some(&[3, 4]))]));
+
+    // A replacement is a new revision of the same scope, with its own input.
+    let a2 = cache.publish_with_input(&a, a1, snap(&[1, 2, 5, 6], 3), 3).await.unwrap();
+    assert_eq!(inventory(&cache, Some(2)).await, listed(3, 0, &[("b", 2, None), ("a", 3, Some(&[1, 2, 5]))]));
+    // The publication that lost the race changes nothing.
+    assert!(cache.publish_with_input(&a, a1, snap(&[1, 2], 4), 2).await.is_err());
+    assert_eq!(inventory(&cache, Some(3)).await, None);
+
+    // "b" is the least recently used: an unlisted request-local publication evicts it.
+    publish_input(&cache, "native-7", &[5, 6], 2, 5).await;
+    assert_eq!(resident(&cache, &b).await, None);
+    assert_eq!(inventory(&cache, Some(3)).await, listed(4, 0, &[("a", 3, None)]));
+    // Evicting an unlisted entry is not a change: "native-7" is the least recently used once "a" is reused.
+    assert!(cache.lookup(&a, Prompt::text(&[1, 2, 5, 9])).await.unwrap().is_local());
+    let observed = cache.lookup(&b, Prompt::text(&[0])).await.unwrap().revision;
+    let b5 = cache.publish_with_input(&b, observed, snap(&[3, 4], 6), 2).await.unwrap();
+    assert_eq!(resident(&cache, "native-7").await, None);
+    assert_eq!(inventory(&cache, Some(4)).await, listed(5, 0, &[("a", 3, None), ("b", 5, Some(&[3, 4]))]));
+    // A replacement that advertises the same input (a completion after its prefill) changes nothing advertised.
+    cache.publish_with_input(&b, b5, snap(&[3, 4, 9], 7), 2).await.unwrap();
+    assert_eq!(resident(&cache, &b).await.map(|(_, byte)| byte), Some(7));
+    assert_eq!(inventory(&cache, Some(5)).await, None);
+
+    // A replacement that can no longer restore from token 0 withdraws the scope.
+    let floor = Arc::new(Snapshot::new("p".into(), vec![1, 2, 5, 6, 7], 1, [0, 5, 5], vec![8], vec![7; 8].into()));
+    let a3 = cache.publish_with_input(&a, a2, floor, 5).await.unwrap();
+    assert_eq!(inventory(&cache, Some(5)).await, listed(6, 0, &[("b", 5, None)]));
+    // A later listable replacement brings it back under a new revision.
+    cache.publish_with_input(&a, a3, snap(&[1, 2], 8), 2).await.unwrap();
+    assert_eq!(inventory(&cache, Some(6)).await, listed(7, 0, &[("b", 5, None), ("a", 7, Some(&[1, 2]))]));
+}
+
+#[tokio::test]
+async fn local_inventory_reset_and_shutdown() {
+    let cache = local_cache();
+    let a = scoped_session("a");
+    let old = publish_input(&cache, &a, &[1, 2], 2, 1).await;
+    assert_eq!(inventory(&cache, None).await, listed(1, 0, &[("a", 1, Some(&[1, 2]))]));
+
+    // A reset drops every entry and counts once, also when there was nothing to drop.
+    cache.clear_local().await.unwrap();
+    assert_eq!(inventory(&cache, Some(1)).await, listed(2, 1, &[]));
+    cache.clear_local().await.unwrap();
+    assert_eq!(inventory(&cache, Some(2)).await, listed(3, 2, &[]));
+    // A publication that observed the cache before the reset stays out.
+    assert!(cache.publish_with_input(&a, old, snap(&[1, 2], 2), 2).await.is_err());
+    assert_eq!(inventory(&cache, Some(3)).await, None);
+    // Generations keep counting across the reset, so a pre-reset cursor still gets the new entry's tokens.
+    publish_input(&cache, &a, &[1, 2], 2, 3).await;
+    assert_eq!(inventory(&cache, Some(1)).await, listed(4, 2, &[("a", 4, Some(&[1, 2]))]));
+
+    cache.shutdown().await;
+    assert!(cache.snapshot_inventory(None).await.is_err());
+    assert!(cache.snapshot_inventory(Some(4)).await.is_err());
 }

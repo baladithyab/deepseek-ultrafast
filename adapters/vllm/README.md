@@ -2,7 +2,7 @@
 
 An opt-in `EngineCoreClient` that serves vLLM's `AsyncLLM` from the in-process UltraFast native engine (the `ultrafast_native` extension) instead of vLLM's engine-core process. Contract and rationale: [`docs/BIS-VLLM-ADAPTER.md`](../../docs/BIS-VLLM-ADAPTER.md) (M1 seam, section 3 startup, 4 stream mapping, 5 lifecycle, 6 controls).
 
-**Status: nothing here has run on a GPU or against the Rust engine.** The tests use the real vLLM at the pinned commit (its types, `AsyncLLM`, `InputProcessor`, `OutputProcessor`, detokenizer, stat-logger plumbing) with a pure-Python test double of the extension. They show the adapter's shape, ordering, failure and shutdown behavior; they say nothing about the engine or about GPU conformance.
+The CPU tests use the pinned vLLM interfaces and a Python test double of the extension. The one-worker GPU fixture separately checks that a real native restore agrees with the events published on ZMQ.
 
 ## What is in the directory
 
@@ -44,7 +44,8 @@ The adapter is never imported in stock mode. If the switch is on and the extensi
 | expert parallel, EPLB, elastic EP, fault tolerance, DBO, external/hybrid DP LB | off |
 | `max_num_seqs` | 1 (the engine runs one request at a time; later requests queue natively) |
 | `enable_prefix_caching` | explicitly `false` |
-| speculative, LoRA, KV transfer, EC transfer, watermark, diffusion configs; KV events | unset / off |
+| speculative, LoRA, KV transfer, EC transfer, watermark, diffusion configs | unset |
+| KV events | off by default; the aggregated worker can opt in to the ZMQ bridge below |
 | `client_addresses`, `client_count != 1` | not supported |
 
 Engine arguments: `checkpoint` = `ULTRAFAST_CHECKPOINT` or `model_config.model` (must be a local directory), `max_seq = max_model_len + 64` (the engine's speculative headroom, `4 * MAX_M`), `chunk = max_num_batched_tokens`. The call is `ultrafast_native.Engine(checkpoint, gpus, max_seq, chunk)`, synchronous, and it must report `is_running()` before the client is returned. vLLM's executor class is resolved by `AsyncLLM` but never instantiated: no vLLM worker process starts.
@@ -59,7 +60,23 @@ Each request becomes `Engine.submit(request_id, token_ids, max_tokens, seed, sto
 
 Rejected before native submission with `VLLMValidationError` (it names the parameter): `n != 1`, `temperature != 1`, `top_p != 1`, `top_k`, `min_p`, penalties, `logit_bias`, `allowed_token_ids`, `bad_words`, stop strings, `ignore_eos`, `min_tokens`, all logprobs forms, structured outputs, `thinking_token_budget`, repetition detection, trace replay, watermarking, any `extra_args` (this carries `kv_transfer_params`), non-zero `priority`, `data_parallel_rank != 0`, LoRA, multimodal, prompt embeds, pooling, streaming-input prompts, `kv_hints`, an empty prompt or one with no output room, and a duplicate in-flight request ID. Accepted and ignored: `session_id`, `trace_headers`.
 
-The processed `cache_salt` is the local reuse scope. BIS derives it at its trust boundary; any other caller must supply an opaque, access-scoped key. A missing or empty salt, or `skip_reading_prefix_cache=True`, leaves that request isolated and does not update a shared namespace. vLLM's own prefix cache and Dynamo KV events stay off.
+The processed `cache_salt` is the local reuse scope. BIS derives it at its trust boundary; any other caller must supply an opaque, access-scoped key. A missing or empty salt, or `skip_reading_prefix_cache=True`, leaves that request isolated and does not update a shared namespace. vLLM's own prefix cache stays off.
+
+## One-worker KV events
+
+With `ULTRAFAST_KV_EVENTS=1` and vLLM's ZMQ event publisher enabled, the shim publishes complete blocks from committed, scoped text snapshots. It excludes truncated snapshots and generated tokens. Replacement and eviction remove stale blocks; resetting the store clears the worker's entries.
+
+In BIS, set the same explicit event block size on the worker and subscriber. For the first smoke use one aggregated worker, TCS off, and `b10_routing_config.use_kv_events=false`. The publisher test does not exercise router selection.
+
+The wire medium is `CPU_TIER1`. Dynamo maps it to its host tier; UltraFast stores the bytes in pageable memory and restores through pinned staging buffers. Before using these events for selection, qualify the host restore weight and check prompts that end on a block boundary: the engine always recomputes the final prompt token.
+
+Run the conformance check on a Linux GPU worker with the native CUDA wheel and this adapter installed:
+
+```sh
+ULTRAFAST_KV_EVENTS=1 ULTRAFAST_NATIVE_CKPT=/models ULTRAFAST_NATIVE_GPUS=0,1,2,3 \
+  python -m pytest crates/python/tests/test_engine.py \
+  -k one_worker_publishes_the_prefix_it_can_restore_then_removes_it -v
+```
 
 ## Streams to outputs
 
@@ -96,4 +113,4 @@ PYTHONPATH=<ENV_DIR>/vllm-src ULTRAFAST_VLLM_SRC=<ENV_DIR>/vllm-src <ENV_DIR>/ve
 
 ## Not verified here
 
-GPU or Rust-engine behavior; the real PyO3 extension (the test double follows the frozen interface, not the build); the BIS driver's use of `stat_loggers` and health; that vLLM's EOS equals the engine's; multimodal checkpoints (only per-request rejection, no startup check); a Linux run of `test_env.sh`; behavior of the sync `LLMEngine` path (not patched).
+The CPU adapter tests do not load the CUDA extension. They also do not qualify end-to-end BIS worker selection, the EOS identity comparison, multimodal checkpoints, a Linux run of `test_env.sh`, or the unpatched sync `LLMEngine` path.

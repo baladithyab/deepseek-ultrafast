@@ -115,6 +115,57 @@ def default_script(job: Submitted) -> Script:
     return Script(tokens=[2 + (job.seed + i) % 20 for i in range(job.max_tokens)])
 
 
+class FakeInventory:
+    """`Engine.cache_snapshot_inventory` as the native contract states it.
+
+    One snapshot per scope; every change bumps the generation, which is also the
+    new entry's revision; a reset bumps the generation and the epoch. Thread
+    safe, since the bridge polls from its own thread.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.generation = 0
+        self.epoch = 0
+        self._entries: dict[str, tuple[int, list[int]]] = {}
+        self.calls: list[int | None] = []
+        self.error: BaseException | None = None
+
+    def install(self, scope: str, token_ids: Sequence[int]) -> None:
+        with self._lock:
+            self.generation += 1
+            self._entries.pop(scope, None)
+            self._entries[scope] = (self.generation, list(token_ids))
+
+    def evict(self, scope: str) -> None:
+        with self._lock:
+            del self._entries[scope]
+            self.generation += 1
+
+    def reset(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self.generation += 1
+            self.epoch += 1
+
+    def __call__(self, after: int | None = None):
+        with self._lock:
+            self.calls.append(after)
+            if self.error is not None:
+                raise self.error
+            if after == self.generation:
+                return None
+            full = after is None or after > self.generation
+            return (
+                self.generation,
+                self.epoch,
+                [
+                    (scope, revision, list(ids) if full or revision > after else None)
+                    for scope, (revision, ids) in self._entries.items()
+                ],
+            )
+
+
 class FakeEngine:
     """`Engine` with one running slot and an unbounded queue."""
 
@@ -150,6 +201,7 @@ class FakeEngine:
         self._current: str | None = None
         self._worker: asyncio.Task[None] | None = None
         self._lock = threading.Lock()
+        self.inventory = FakeInventory()
         FakeEngine.instances.append(self)
 
     # -- Engine interface --
@@ -198,6 +250,9 @@ class FakeEngine:
         with self._lock:
             busy = self._current is not None or bool(self._queue)
         return not busy
+
+    def cache_snapshot_inventory(self, after: int | None = None):
+        return self.inventory(after)
 
     def close(self) -> None:
         self.close_calls += 1

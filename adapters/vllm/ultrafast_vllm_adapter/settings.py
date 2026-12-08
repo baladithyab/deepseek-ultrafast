@@ -31,6 +31,9 @@ DEFAULT_MAX_PENDING_TOKENS = 4096
 ENV_CHECKPOINT = "ULTRAFAST_CHECKPOINT"
 ENV_GPUS = "ULTRAFAST_GPUS"
 ENV_MAX_PENDING_TOKENS = "ULTRAFAST_MAX_PENDING_TOKENS"
+# `1` publishes the native snapshot inventory as KV events (see `kv_events.py`);
+# without it, `kv_events_config.enable_kv_cache_events` is rejected.
+ENV_KV_EVENTS = "ULTRAFAST_KV_EVENTS"
 
 # vLLM parallelism sizes that must be 1: the native engine does its own tensor
 # parallelism and has no pipeline, context or data parallel dimension.
@@ -78,6 +81,7 @@ def validate_topology(
     client_addresses: Mapping[str, object] | None,
     client_count: int,
     client_index: int,
+    environ: Mapping[str, str] | None = None,
 ) -> None:
     """Raise `UltraFastConfigError` naming every setting the engine cannot honor."""
     problems: list[str] = []
@@ -116,9 +120,7 @@ def validate_topology(
         if getattr(vllm_config, name) is not None:
             problems.append(f"{name} must be unset")
 
-    kv_events = vllm_config.kv_events_config
-    if kv_events is not None and kv_events.enable_kv_cache_events:
-        problems.append("kv_events_config.enable_kv_cache_events must be off")
+    problems.extend(_kv_events_problems(vllm_config, os.environ if environ is None else environ))
 
     if problems:
         raise UltraFastConfigError(
@@ -167,6 +169,41 @@ def resolve_settings(
         max_model_len=max_model_len,
         max_pending_tokens=max_pending,
     )
+
+
+def kv_events_enabled(vllm_config: VllmConfig) -> bool:
+    """Whether to publish KV events; `validate_topology` has checked the opt-in."""
+    kv_events = vllm_config.kv_events_config
+    return kv_events is not None and kv_events.enable_kv_cache_events
+
+
+def _kv_events_problems(vllm_config: VllmConfig, env: Mapping[str, str]) -> list[str]:
+    raw = env.get(ENV_KV_EVENTS, "0")
+    if raw not in ("0", "1"):
+        return [f"{ENV_KV_EVENTS}={raw!r} must be 0 or 1"]
+    enabled = kv_events_enabled(vllm_config)
+    if raw == "0":
+        if enabled:
+            return [
+                (
+                    "kv_events_config.enable_kv_cache_events must be off unless "
+                    f"{ENV_KV_EVENTS}=1 publishes the native snapshot inventory"
+                )
+            ]
+        return []
+    if not enabled:
+        return [f"{ENV_KV_EVENTS}=1 needs kv_events_config.enable_kv_cache_events"]
+    problems = []
+    publisher = vllm_config.kv_events_config.publisher
+    if publisher != "zmq":
+        problems.append(f"kv_events_config.publisher must be 'zmq', got {publisher!r}")
+    cache = vllm_config.cache_config
+    if not cache.user_specified_block_size:
+        problems.append(
+            "cache_config.block_size must be set explicitly to the router's KV block "
+            "size when publishing KV events"
+        )
+    return problems
 
 
 def _parse_gpus(raw: str | None, tensor_parallel_size: int, problems: list[str]) -> tuple[int, ...]:

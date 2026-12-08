@@ -16,6 +16,9 @@ Failure modes, from least to most severe:
 * A request's stream breaking while the engine is alive: that request ends with
   `FinishReason.ERROR` (vLLM raises `GenerationError` to its caller) and the
   other requests continue.
+* KV event publishing failing (when enabled): `resources.engine_dead` turns
+  true, so health checks fail and new requests are refused; in-flight requests
+  finish.
 * The runtime stopping under in-flight requests: `resources.engine_dead`, and
   `get_output_async` raises `EngineDeadError`, which `AsyncLLM` propagates to
   every request.
@@ -31,6 +34,7 @@ from collections.abc import Callable
 from typing import Any
 
 from vllm.config import VllmConfig
+from vllm.config.kv_events import KVEventsConfig
 from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.logger import init_logger
 from vllm.outputs import RequestError
@@ -50,10 +54,12 @@ from ultrafast_vllm_adapter.errors import (
     UltraFastUnsupportedError,
 )
 from ultrafast_vllm_adapter.events import RequestTranslator
+from ultrafast_vllm_adapter.kv_events import SnapshotEventBridge
 from ultrafast_vllm_adapter.native import Engine, TokenStream, load_engine_class
 from ultrafast_vllm_adapter.requests import SubmitPlan, plan_request
 from ultrafast_vllm_adapter.settings import (
     NativeSettings,
+    kv_events_enabled,
     resolve_settings,
     validate_topology,
 )
@@ -67,11 +73,13 @@ class _Resources:
     """The slice of vLLM's `BackgroundResources` that `AsyncLLM` reads.
 
     `engine_dead` asks the runtime each time, so a runtime that stopped without
-    any request noticing still reads as dead to `AsyncLLM.errored`.
+    any request noticing still reads as dead to `AsyncLLM.errored`. A failed KV
+    event bridge reads as dead too: the router would act on stale blocks.
     """
 
-    def __init__(self, engine: Engine) -> None:
+    def __init__(self, engine: Engine, kv_events: SnapshotEventBridge | None) -> None:
         self._engine = engine
+        self._kv_events = kv_events
         self.dead = False
         self.dead_reason: str | None = None
         self.closed = False
@@ -79,7 +87,12 @@ class _Resources:
 
     @property
     def engine_dead(self) -> bool:
-        return self.dead or self.closed or not self._engine.is_running()
+        return (
+            self.dead
+            or self.closed
+            or (self._kv_events is not None and self._kv_events.error is not None)
+            or not self._engine.is_running()
+        )
 
 
 class _RequestState:
@@ -118,11 +131,14 @@ class UltraFastEngineCoreClient(EngineCoreClient):
         vllm_config: VllmConfig,
         engine: Engine,
         settings: NativeSettings,
+        *,
+        kv_events: SnapshotEventBridge | None = None,
     ) -> None:
         self.vllm_config = vllm_config
         self.engine = engine
         self.settings = settings
-        self.resources = _Resources(engine)
+        self.kv_events = kv_events
+        self.resources = _Resources(engine, kv_events)
         # One native engine, reported as rank 0 of a data-parallel group of one.
         self.engine_ranks_managed = [0]
         self.client_index = 0
@@ -332,6 +348,11 @@ class UltraFastEngineCoreClient(EngineCoreClient):
 
     # -- engine-wide operations --------------------------------------------
 
+    def get_kv_event_sources(self) -> dict[int, KVEventsConfig]:
+        """The KV event publisher as rank 0 while it is bound; empty otherwise."""
+        config = None if self.kv_events is None else self.kv_events.publisher_config
+        return {} if config is None else {0: config}
+
     async def get_supported_tasks_async(self) -> tuple[SupportedTask, ...]:
         return ("generate",)
 
@@ -402,8 +423,9 @@ class UltraFastEngineCoreClient(EngineCoreClient):
     def shutdown(self, timeout: float | None = None) -> None:
         """Stop admission, cancel in-flight work, then stop the native engine.
 
-        Outstanding streams end with `abort` rather than hanging. `timeout`
-        bounds the wait for `Engine.close`; a close still running after it is
+        Outstanding streams end with `abort` rather than hanging. The KV event
+        bridge, if any, stops and releases its socket before the engine closes.
+        `timeout` bounds each of those waits; a close still running after it is
         reported and left to finish in its own thread.
         """
         resources = self.resources
@@ -414,7 +436,11 @@ class UltraFastEngineCoreClient(EngineCoreClient):
         for request_id in list(self._active):
             self.engine.cancel(request_id)
         self._finish_streams()
-        self._close_engine(timeout)
+        try:
+            if self.kv_events is not None:
+                self.kv_events.close(timeout)
+        finally:
+            self._close_engine(timeout)
 
     def _finish_streams(self) -> None:
         """Answer every request still in flight, on the loop that owns them."""
@@ -533,7 +559,22 @@ def create_engine_core_client(
             raise UltraFastStartupError(
                 "UltraFast native engine reports not running right after start"
             )
-        return UltraFastEngineCoreClient(vllm_config, engine, settings)
+        kv_events = None
+        if kv_events_enabled(vllm_config):
+            try:
+                kv_events = SnapshotEventBridge(
+                    engine, vllm_config.kv_events_config, vllm_config.cache_config.block_size
+                )
+            except Exception as error:
+                raise UltraFastStartupError(
+                    f"UltraFast KV event publisher failed to start: {error}"
+                ) from error
+            logger.info(
+                "Publishing UltraFast cache snapshots as KV events on %s (block_size=%d)",
+                kv_events.publisher_config.endpoint,
+                vllm_config.cache_config.block_size,
+            )
+        return UltraFastEngineCoreClient(vllm_config, engine, settings, kv_events=kv_events)
     except BaseException:
         engine.close()
         raise

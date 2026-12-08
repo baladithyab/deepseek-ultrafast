@@ -20,6 +20,7 @@ def validate(config, **kwargs):
     kwargs.setdefault("client_addresses", None)
     kwargs.setdefault("client_count", 1)
     kwargs.setdefault("client_index", 0)
+    kwargs.setdefault("environ", {})
     validate_topology(config, **kwargs)
 
 
@@ -61,6 +62,38 @@ def test_kv_events_are_rejected_only_when_enabled(vllm_config, monkeypatch):
     monkeypatch.setattr(vllm_config, "kv_events_config", KVEventsConfig(enable_kv_cache_events=True))
     with pytest.raises(UltraFastConfigError, match="enable_kv_cache_events"):
         validate(vllm_config)
+
+
+def events_config(**fields):
+    from vllm.config.kv_events import KVEventsConfig
+
+    return KVEventsConfig(**({"enable_kv_cache_events": True} | fields))
+
+
+def test_kv_events_opt_in_accepts_zmq_with_an_explicit_block_size(make_vllm_config):
+    config = make_vllm_config(block_size=4, kv_events_config=events_config())
+    validate(config, environ={"ULTRAFAST_KV_EVENTS": "1"})
+    with pytest.raises(UltraFastConfigError, match="enable_kv_cache_events must be off"):
+        validate(config, environ={"ULTRAFAST_KV_EVENTS": "0"})
+
+
+@pytest.mark.parametrize(
+    ("overrides", "env", "message"),
+    [
+        ({"block_size": 4}, "1", "needs kv_events_config.enable_kv_cache_events"),
+        ({"block_size": 4, "kv_events_config": events_config()}, "yes", "must be 0 or 1"),
+        (
+            {"block_size": 4, "kv_events_config": events_config(publisher="null")},
+            "1",
+            "publisher must be 'zmq'",
+        ),
+        ({"kv_events_config": events_config()}, "1", "block_size must be set explicitly"),
+    ],
+)
+def test_kv_events_opt_in_problems_are_named(make_vllm_config, overrides, env, message):
+    config = make_vllm_config(**overrides)
+    with pytest.raises(UltraFastConfigError, match=message):
+        validate(config, environ={"ULTRAFAST_KV_EVENTS": env})
 
 
 def test_external_and_multi_client_setups_are_rejected(vllm_config):

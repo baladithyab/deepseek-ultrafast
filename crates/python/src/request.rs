@@ -9,9 +9,12 @@ pub fn request_id(id: &str) -> Result<(), String> {
     if id.is_empty() { Err("request_id must not be empty".into()) } else { Ok(()) }
 }
 
+/// The KV session key of a submission: the caller's non-empty cache scope, which the cache may advertise, or a key of
+/// this submission alone. The scope key comes from the KV crate, so the cache recognises exactly these.
+#[cfg(feature = "gpu")]
 pub fn cache_session(scope: Option<&str>, submission: u64) -> String {
     match scope.filter(|s| !s.is_empty()) {
-        Some(scope) => format!("scope:{scope}"),
+        Some(scope) => deepseek_ultrafast_kv_transfer::scoped_session(scope),
         None => format!("native-{submission}"),
     }
 }
@@ -70,14 +73,19 @@ mod tests {
     const VOCAB: i32 = 100;
     const IMAGE: i32 = 90;
 
+    #[cfg(feature = "gpu")]
     #[test]
     fn cache_scope_is_stable_and_cannot_alias_a_request_local_key() {
+        use deepseek_ultrafast_kv_transfer::session_scope;
         assert_eq!(cache_session(Some("a"), 1), cache_session(Some("a"), 2));
         assert_ne!(cache_session(Some("a"), 1), cache_session(Some("b"), 1));
         let private = cache_session(None, 1);
         assert_ne!(private, cache_session(None, 2));
         assert_ne!(private, cache_session(Some(&private), 1));
         assert_eq!(cache_session(Some(""), 1), private);
+        // The cache advertises the scope it was given and never a request-local key.
+        assert_eq!(session_scope(&cache_session(Some("a"), 1)), Some("a"));
+        assert_eq!(session_scope(&private), None);
     }
 
     #[test]
