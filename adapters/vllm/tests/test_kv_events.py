@@ -116,7 +116,7 @@ def wire():
 def stored(event: dict, salt: str, tokens: list[int]) -> list[int]:
     """Check one store event as Dynamo's map decoder reads it; return its hashes."""
     assert event["type"] == "BlockStored"
-    assert event["cache_salt"] == salt
+    assert event.get("cache_salt") == salt  # the encoder omits a None salt, which Dynamo reads as no salt
     assert event["medium"] == "CPU_TIER1"  # host tier, never GPU
     assert event["block_size"] == BLOCK
     assert event["lora_name"] is None
@@ -198,6 +198,29 @@ def test_scopes_are_separate_namespaces_with_stable_ids(wire):
     engine.inventory.install("tenant-a", prompt)  # the same content gets the same IDs
     (event,) = subscriber.batch()
     assert stored(event, "tenant-a", prompt) == a_hashes
+
+
+def test_the_default_scope_is_published_without_a_salt():
+    """Salt-less requests are hashed in the router's salt-less namespace, so their shared scope must be too."""
+    engine = FakeEngine("ckpt", [0], 320, 128, scripted=False)
+    port = free_port()
+    subscriber = Subscriber(port)
+    bridge = SnapshotEventBridge(engine, events_config(port), BLOCK, poll_interval_s=0.002, unsalted_scope="deployment")
+    try:
+        warm_up(engine, subscriber)
+        prompt = list(range(40, 48))
+        engine.inventory.install("deployment", prompt)
+        (event,) = subscriber.batch()
+        default = stored(event, None, prompt)
+        engine.inventory.install("tenant-a", prompt)
+        (event,) = subscriber.batch()
+        assert not set(stored(event, "tenant-a", prompt)) & set(default), "the default scope stays its own namespace"
+        engine.inventory.evict("deployment")
+        (event,) = subscriber.batch()
+        assert removed(event) == default[::-1]
+    finally:
+        bridge.close()
+        subscriber.close()
 
 
 def test_a_reset_clears_everything_before_new_snapshots(wire):

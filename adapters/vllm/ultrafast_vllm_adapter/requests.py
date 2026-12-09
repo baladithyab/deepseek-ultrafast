@@ -119,7 +119,9 @@ def check_sampling_params(params: SamplingParams) -> None:
         raise _reject(f"max_tokens below 1 (got {params.max_tokens})", "max_tokens", params.max_tokens)
 
 
-def plan_request(request: EngineCoreRequest, *, max_model_len: int) -> SubmitPlan:
+def plan_request(
+    request: EngineCoreRequest, *, max_model_len: int, default_cache_scope: str | None = None
+) -> SubmitPlan:
     """Validate a processed request and derive its `Engine.submit` arguments.
 
     `max_tokens` is clamped to the context room (`max_model_len - prompt`) and
@@ -182,5 +184,8 @@ def plan_request(request: EngineCoreRequest, *, max_model_len: int) -> SubmitPla
         seed=seed,
         stop_token_ids=[eos, *custom],
         eos_token_id=eos,
-        cache_scope=None if params.skip_reading_prefix_cache else request.cache_salt,
+        # A request that skips prefix-cache reads keeps a key of its own; one without a salt shares the default.
+        cache_scope=None
+        if params.skip_reading_prefix_cache
+        else (request.cache_salt or default_cache_scope),
     )

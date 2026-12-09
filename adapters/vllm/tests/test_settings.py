@@ -136,6 +136,13 @@ def test_environment_overrides(vllm_config, tmp_path):
     assert settings.gpus == (3,) and settings.max_pending_tokens == 9
 
 
+def test_default_cache_scope_is_opt_in(vllm_config):
+    assert resolve_settings(vllm_config, {}).default_cache_scope is None
+    assert resolve_settings(vllm_config, {"ULTRAFAST_DEFAULT_CACHE_SCOPE": "  "}).default_cache_scope is None
+    settings = resolve_settings(vllm_config, {"ULTRAFAST_DEFAULT_CACHE_SCOPE": "deployment"})
+    assert settings.default_cache_scope == "deployment"
+
+
 @pytest.mark.parametrize(
     ("env", "message"),
     [

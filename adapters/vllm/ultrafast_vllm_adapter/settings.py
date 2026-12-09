@@ -35,6 +35,11 @@ ENV_MAX_PENDING_TOKENS = "ULTRAFAST_MAX_PENDING_TOKENS"
 # `1` publishes the native snapshot inventory as KV events (see `kv_events.py`);
 # without it, `kv_events_config.enable_kv_cache_events` is rejected.
 ENV_KV_EVENTS = "ULTRAFAST_KV_EVENTS"
+# Cache scope for requests that carry no `cache_salt`. Unset, each such request
+# gets a key of its own and reuses nothing. Set it only where every request may
+# share cached prefixes with every other, such as a deployment serving one
+# organization: it is what vLLM's own prefix cache does with salt-less requests.
+ENV_DEFAULT_CACHE_SCOPE = "ULTRAFAST_DEFAULT_CACHE_SCOPE"
 
 # vLLM parallelism sizes that must be 1: the native engine does its own tensor
 # parallelism and has no pipeline, context or data parallel dimension.
@@ -74,6 +79,7 @@ class NativeSettings:
     chunk: int
     max_model_len: int
     max_pending_tokens: int
+    default_cache_scope: str | None = None
 
 
 def disable_prefix_caching(vllm_config: VllmConfig) -> bool | None:
@@ -179,6 +185,7 @@ def resolve_settings(
         chunk=chunk,
         max_model_len=max_model_len,
         max_pending_tokens=max_pending,
+        default_cache_scope=env.get(ENV_DEFAULT_CACHE_SCOPE, "").strip() or None,
     )
 
 

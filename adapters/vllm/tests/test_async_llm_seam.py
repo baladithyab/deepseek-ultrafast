@@ -199,6 +199,25 @@ def test_generate_carries_effective_cache_scope_to_native(seam, salt, skip_readi
     run(scenario())
 
 
+@pytest.mark.parametrize(
+    ("salt", "skip_reading", "expected"),
+    [(None, False, "deployment"), ("tenant-scope", False, "tenant-scope"), (None, True, None)],
+)
+def test_salt_less_requests_share_the_configured_default_scope(seam, monkeypatch, salt, skip_reading, expected):
+    monkeypatch.setenv("ULTRAFAST_DEFAULT_CACHE_SCOPE", "deployment")
+
+    async def scenario():
+        llm = seam()
+        prompt = TokensPrompt(prompt_token_ids=PROMPT, cache_salt=salt)
+        params = delta_params(max_tokens=1, skip_reading_prefix_cache=skip_reading)
+        outputs = [out async for out in llm.generate(prompt, params, "default-scope")]
+        assert outputs[-1].finished
+        submitted, = seam.module.last.submitted
+        assert submitted.cache_scope == expected
+
+    run(scenario())
+
+
 def test_harness_prefix_caching_is_turned_off_and_requests_still_scope(seam):
     """BIS's harness forces `enable_prefix_caching=True`; startup must not fail on it."""
 

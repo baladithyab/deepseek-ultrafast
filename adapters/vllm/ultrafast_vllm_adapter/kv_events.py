@@ -14,7 +14,9 @@ snapshot removes its old tail leaf-first, then stores the new one; a reset epoch
 becomes `AllBlocksCleared`.
 
 The raw scope is published as `cache_salt` (Dynamo hashes the blocks in that
-namespace) and is never logged.
+namespace) and is never logged. The one exception is `unsalted_scope`, the
+adapter's default scope for requests without a salt: it is published with no
+salt, because the router hashes those requests in the salt-less namespace.
 """
 
 from __future__ import annotations
@@ -84,6 +86,7 @@ class SnapshotEventBridge:
         block_size: int,
         *,
         poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
+        unsalted_scope: str | None = None,
     ) -> None:
         if not kv_events_config.enable_kv_cache_events or kv_events_config.publisher != "zmq":
             raise ValueError("KV events need enable_kv_cache_events and the zmq publisher")
@@ -93,6 +96,7 @@ class SnapshotEventBridge:
         self._block_size = block_size
         self._pack = struct.Struct(f"<{block_size}I").pack
         self._interval = poll_interval_s
+        self._unsalted = unsalted_scope
         self._generation: int | None = None
         self._epoch: int | None = None
         self._scopes: dict[str, _Scope] = {}
@@ -229,7 +233,7 @@ class SnapshotEventBridge:
             lora_id=None,
             medium=MEDIUM,
             lora_name=None,
-            cache_salt=scope,
+            cache_salt=None if scope == self._unsalted else scope,
         )
 
 

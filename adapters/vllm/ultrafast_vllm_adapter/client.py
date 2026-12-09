@@ -145,6 +145,7 @@ class UltraFastEngineCoreClient(EngineCoreClient):
         self.client_index = 0
         self.client_count = 1
         self._max_model_len = settings.max_model_len
+        self._default_cache_scope = settings.default_cache_scope
         self._active: dict[str, _RequestState] = {}
         # Output waiting for `get_output_async`, one coalesced entry per request.
         self._ready: dict[str, EngineCoreOutput] = {}
@@ -162,13 +163,17 @@ class UltraFastEngineCoreClient(EngineCoreClient):
         is the only place `n > 1` is visible: vLLM expands it into child
         requests above the engine client.
         """
-        plan_request(request, max_model_len=self._max_model_len)
+        plan_request(
+            request, max_model_len=self._max_model_len, default_cache_scope=self._default_cache_scope
+        )
 
     async def add_request_async(self, request: EngineCoreRequest) -> None:
         self._bind_loop()
         if self.resources.engine_dead:
             raise EngineDeadError()
-        plan = plan_request(request, max_model_len=self._max_model_len)
+        plan = plan_request(
+            request, max_model_len=self._max_model_len, default_cache_scope=self._default_cache_scope
+        )
         if plan.request_id in self._active:
             raise VLLMValidationError(
                 f"request id {plan.request_id!r} is already in flight",
@@ -572,7 +577,10 @@ def create_engine_core_client(
         if kv_events_enabled(vllm_config):
             try:
                 kv_events = SnapshotEventBridge(
-                    engine, vllm_config.kv_events_config, vllm_config.cache_config.block_size
+                    engine,
+                    vllm_config.kv_events_config,
+                    vllm_config.cache_config.block_size,
+                    unsalted_scope=settings.default_cache_scope,
                 )
             except Exception as error:
                 raise UltraFastStartupError(

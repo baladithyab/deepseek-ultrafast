@@ -136,6 +136,18 @@ def test_session_id_is_not_a_cache_scope():
     assert plan(make_request(session_id="s", data_parallel_rank=0)).cache_scope is None
 
 
+def test_a_request_without_a_salt_shares_the_default_scope_when_one_is_set():
+    def scope(default, **fields):
+        return plan_request(make_request(**fields), max_model_len=MAX_MODEL_LEN, default_cache_scope=default).cache_scope
+
+    assert scope(None) is None, "no default: a key of its own"
+    assert scope("shared") == "shared"
+    assert scope("shared", cache_salt="") == "shared", "an empty salt is no salt"
+    assert scope("shared", cache_salt="tenant") == "tenant", "a salt always wins"
+    skip = make_request(params_kwargs={"skip_reading_prefix_cache": True})
+    assert plan_request(skip, max_model_len=MAX_MODEL_LEN, default_cache_scope="shared").cache_scope is None
+
+
 def test_prompt_problems():
     with pytest.raises(VLLMValidationError, match="empty"):
         plan(make_request(prompt=[]))
