@@ -13,22 +13,19 @@ pub enum Capture {
     Prefill,
     Complete(usize),
 }
-const PROMPT_REWIND: usize = 256;
+
+/// Tokens of per-token state (sliding-window KV and compressor history) each snapshot saves, counted back from its
+/// end. Saving the whole sequence up to `SAVED_TAIL` makes a snapshot restorable from token 0, so any shared prefix
+/// reuses it and the local inventory advertises it as KV events. A sequence longer than `SAVED_TAIL` restores only
+/// from `len - SAVED_TAIL + TAIL_READ` and is not advertised. Each saved token costs the sliding-window rows of every
+/// encoder layer plus the compressor history: 32 KiB per token for DeepSeek-V4.1-Flash.
+const SNAPSHOT_TAIL: usize = deepseek_ultrafast_kv_transfer::SAVED_TAIL;
 
 impl Capture {
     fn input_tokens(self, total: usize) -> Result<usize> {
         let generated = match self { Self::Prefill => 0, Self::Complete(n) => n };
         total.checked_sub(generated).filter(|&n| n > 0)
             .ok_or_else(|| anyhow::anyhow!("invalid capture input boundary"))
-    }
-    fn tail(self) -> usize {
-        let generated = match self {
-            Self::Prefill => 0,
-            Self::Complete(n) => n,
-        };
-        generated
-            .saturating_add(deepseek_ultrafast_kv_transfer::TAIL_READ + PROMPT_REWIND)
-            .min(deepseek_ultrafast_kv_transfer::SAVED_TAIL)
     }
 }
 
@@ -195,11 +192,11 @@ impl Publisher {
         let Some(slot) = take_slot(&mut self.slots.lock().unwrap(), phase) else {
             return Ok(());
         };
-        if !slot.fits(rank, tokens.len(), phase.tail()) {
+        if !slot.fits(rank, tokens.len(), SNAPSHOT_TAIL) {
             self.slots.lock().unwrap().push(slot);
             return Ok(());
         }
-        let image = slot.capture(rank, tokens, images, &self.fingerprint, phase.tail())?;
+        let image = slot.capture(rank, tokens, images, &self.fingerprint, SNAPSHOT_TAIL)?;
         let returned = self.slots.clone();
         let finish = Box::new(move || {
             let (snapshot, slot) = image.finish()?;
