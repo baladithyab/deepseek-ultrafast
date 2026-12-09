@@ -2,6 +2,8 @@
 
 Fork issue [#5](https://github.com/baladithyab/deepseek-ultrafast/issues/5) (epic [#4](https://github.com/baladithyab/deepseek-ultrafast/issues/4)). Implementers use this to build [#6](https://github.com/baladithyab/deepseek-ultrafast/issues/6)–[#13](https://github.com/baladithyab/deepseek-ultrafast/issues/13). It is a contract, not a release note: **nothing here has run on a GPU.** Internal evaluation only; the engine license (`LICENSE`) still applies.
 
+**Implementation status:** the adapter described here has since been built and run on B200 and B300 deployments. [`BIS-VLLM-ARCHITECTURE.md`](BIS-VLLM-ARCHITECTURE.md) describes what was built, with diagrams and measurements; statements below about nothing having run are from before that.
+
 Scope: text-only, aggregated, one replica, TP4 on four B200, explicit context cap, no Redis, no peer fetch. SGLang, multimodal, prefill/decode split, 1M qualification and peer KV transfer are out of scope (#4).
 
 Evidence tags: **[read]** confirmed by reading source at the pinned revisions. **[inference]** reasoned from source, not executed. **[reported]** observed by the integrator in a non-public worker driver; no reference is given, so the conformance checks below re-establish it. **[open]** needs evidence from a named issue.
