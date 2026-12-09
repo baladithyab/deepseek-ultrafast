@@ -116,7 +116,9 @@ fn drain(
     publish: impl Fn(&str, Revision, Arc<Snapshot>, usize, Option<Arc<str>>) -> Result<Revision>,
 ) -> Result<()> {
     while let Ok(work) = recv.recv() {
+        let started = std::time::Instant::now();
         let snapshot = (work.finish)()?;
+        let (bytes, copied) = (snapshot.manifest.bytes, started.elapsed());
         let mut revision = work.revision.lock().unwrap();
         if let Some(expected) = *revision {
             match publish(&work.session, expected, snapshot, work.input_tokens, work.session_id) {
@@ -129,6 +131,11 @@ fn drain(
             }
         }
         drop(revision);
+        deepseek_ultrafast_logging::diagnostic!(
+            "KV publication timing: bytes={bytes} copy_hash_ms={:.1} total_ms={:.1}",
+            copied.as_secs_f64() * 1e3,
+            started.elapsed().as_secs_f64() * 1e3,
+        );
         pending.finish(&work.session);
     }
     Ok(())

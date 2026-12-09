@@ -3,7 +3,7 @@ use anyhow::{Result, ensure};
 use deepseek_ultrafast_cuda::{self as cu, DevPtr};
 
 pub use deepseek_ultrafast_kv_transfer::TAIL_READ;
-use deepseek_ultrafast_kv_transfer::{Encoding, ImageSpan, SAVED_TAIL, Segment, Snapshot};
+use deepseek_ultrafast_kv_transfer::{Encoding, ImageSpan, PayloadHasher, SAVED_TAIL, Segment, Snapshot};
 
 pub struct ExportSlot {
     image: cu::Buffer,
@@ -108,6 +108,9 @@ impl ExportSlot {
 }
 
 impl PendingExport {
+    /// Copies the captured image to host memory and builds the snapshot. The copy runs through the two halves of
+    /// the pinned staging buffer: while one half is in flight, the other is hashed and appended, so hashing
+    /// overlaps the transfer instead of making a second pass over the payload.
     pub fn finish(mut self) -> Result<(Snapshot, ExportSlot)> {
         let device = cu::Device::new(self.slot.device)?;
         device.bind()?;
@@ -125,14 +128,32 @@ impl PendingExport {
             .try_fold(0usize, |n, s| Ok::<_, anyhow::Error>(n + s.stored_bytes()?))?;
         let mut data = Vec::new();
         data.try_reserve_exact(bytes)?;
-        for offset in (0..bytes).step_by(self.slot.staging.bytes) {
-            let n = (bytes - offset).min(self.slot.staging.bytes);
-            let buf = &mut self.slot.staging.as_mut_slice::<u8>()[..n];
-            cu::memcpy_dtoh_async(buf, self.slot.image.ptr + offset as u64, &self.slot.stream)?;
-            self.slot.stream.synchronize()?;
-            data.extend_from_slice(buf);
+        let mut hash = PayloadHasher::new();
+        let half = self.slot.staging.bytes / 2;
+        let (first, second) = self.slot.staging.as_mut_slice::<u8>().split_at_mut(half);
+        let halves = [first, &mut second[..half]];
+        let landed = [cu::Event::new()?, cu::Event::new()?];
+        let chunks = bytes.div_ceil(half);
+        let len = |i: usize| (bytes - i * half).min(half);
+        let src = |i: usize| self.slot.image.ptr + (i * half) as u64;
+        let stream = &self.slot.stream;
+        if chunks > 0 {
+            cu::memcpy_dtoh_async(&mut halves[0][..len(0)], src(0), stream)?;
+            landed[0].record(stream)?;
         }
-        let snapshot = Snapshot::encoded(
+        for i in 0..chunks {
+            // The next chunk's buffer was consumed in the previous iteration, so it is free to refill.
+            if i + 1 < chunks {
+                let next = (i + 1) % 2;
+                cu::memcpy_dtoh_async(&mut halves[next][..len(i + 1)], src(i + 1), stream)?;
+                landed[next].record(stream)?;
+            }
+            landed[i % 2].synchronize()?;
+            let chunk = &halves[i % 2][..len(i)];
+            hash.update(chunk);
+            data.extend_from_slice(chunk);
+        }
+        let snapshot = Snapshot::encoded_with_digest(
             self.fingerprint,
             self.tokens,
             self.images,
@@ -140,6 +161,7 @@ impl PendingExport {
             self.encoder_tail,
             self.segments,
             data.into(),
+            hash.finalize(),
         );
         snapshot.validate_encoding()?;
         Ok((snapshot, self.slot))

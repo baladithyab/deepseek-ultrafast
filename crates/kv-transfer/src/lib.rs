@@ -13,7 +13,7 @@ pub use directory::{DEFAULT_DIRECTORY_PREFIX, DEFAULT_REDIS_URL, Revision};
 pub use encoding::{Encoding, Segment};
 pub use inventory::{CACHE_SCOPE_PREFIX, Inventory, InventoryEntry, scoped_session, session_scope};
 pub use rdma::{RdmaRequired, check_rdma, is_rdma_required};
-pub use snapshot::{ImageSpan, MAX_IMAGES, Manifest, Prompt, SAVED_TAIL, Snapshot, TAIL_READ, TokenMatch, VERSION, digest, image_prefix, payload_digest};
+pub use snapshot::{ImageSpan, MAX_IMAGES, Manifest, PayloadHasher, Prompt, SAVED_TAIL, Snapshot, TAIL_READ, TokenMatch, VERSION, digest, image_prefix, payload_digest};
 
 use anyhow::{Result, ensure};
 use deepseek_ultrafast_logging::{Event as LogEvent, EvictionReason};
@@ -915,7 +915,7 @@ impl PeerCache {
     ) -> Result<Revision> {
         ensure!(input_tokens > 0 && input_tokens <= snapshot.manifest.tokens.len(),
                 "invalid KV publication input boundary");
-        snapshot.validate(
+        snapshot.validate_published(
             &self.config.fingerprint,
             self.config.max_seq,
             self.config.max_snapshot_bytes,

@@ -91,7 +91,15 @@ impl Shared {
             let (mut job, mut candidate) = next.map_or((None, None), |(j, c)| (Some(j), c));
             if let Some(job) = job.as_mut() {
                 if let Some(pending) = self.pending.get() {
+                    let started = std::time::Instant::now();
                     pending.wait(&job.session, PUBLICATION_WAIT);
+                    let waited = started.elapsed();
+                    if waited >= std::time::Duration::from_millis(1) {
+                        deepseek_ultrafast_logging::diagnostic!(
+                            "KV admission waited for a same-session publication: ms={:.1}",
+                            waited.as_secs_f64() * 1e3
+                        );
+                    }
                 }
                 candidate = match candidate {
                     Some(c) => match self.runtime.block_on(self.peer().revalidate(&job.session, job.prompt(), c)) {

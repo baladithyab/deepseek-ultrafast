@@ -13,22 +13,44 @@ pub fn digest(bytes: &[u8]) -> String {
 }
 
 pub fn payload_digest(bytes: &[u8]) -> String {
-    if bytes.len() < 1 << 20 {
-        return blake3::hash(bytes).to_hex().to_string();
+    let mut hash = PayloadHasher::new();
+    hash.update(bytes);
+    hash.finalize()
+}
+
+static CHECKSUM_POOL: std::sync::LazyLock<rayon::ThreadPool> = std::sync::LazyLock::new(|| {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(std::thread::available_parallelism().map_or(1, |n| n.get().min(4)))
+        .thread_name(|i| format!("kv-checksum-{i}"))
+        .build()
+        .expect("KV checksum pool")
+});
+
+/// Computes `payload_digest` over bytes that arrive in pieces, such as a snapshot copied off the GPU chunk by
+/// chunk, so hashing can overlap the copy instead of re-reading the whole payload afterwards. BLAKE3 output does
+/// not depend on how the input is split.
+pub struct PayloadHasher(blake3::Hasher);
+
+impl PayloadHasher {
+    pub fn new() -> Self {
+        Self(blake3::Hasher::new())
     }
-    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
-    let pool = POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(std::thread::available_parallelism().map_or(1, |n| n.get().min(4)))
-            .thread_name(|i| format!("kv-checksum-{i}"))
-            .build()
-            .expect("KV checksum pool")
-    });
-    pool.install(|| {
-        let mut hash = blake3::Hasher::new();
-        hash.update_rayon(bytes);
-        hash.finalize().to_hex().to_string()
-    })
+    pub fn update(&mut self, bytes: &[u8]) {
+        if bytes.len() < 1 << 20 {
+            self.0.update(bytes);
+        } else {
+            CHECKSUM_POOL.install(|| self.0.update_rayon(bytes));
+        }
+    }
+    pub fn finalize(&self) -> String {
+        self.0.finalize().to_hex().to_string()
+    }
+}
+
+impl Default for PayloadHasher {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,6 +240,22 @@ impl Snapshot {
         segments: Vec<Segment>,
         data: Bytes,
     ) -> Self {
+        let blake3 = payload_digest(&data);
+        Self::encoded_with_digest(fingerprint, tokens, images, tail_start, encoder_tail, segments, data, blake3)
+    }
+
+    /// Like `encoded`, for a caller that already hashed `data` (with `PayloadHasher`) while producing it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encoded_with_digest(
+        fingerprint: String,
+        tokens: Vec<i32>,
+        images: Vec<ImageSpan>,
+        tail_start: usize,
+        encoder_tail: [usize; 3],
+        segments: Vec<Segment>,
+        data: Bytes,
+        blake3: String,
+    ) -> Self {
         Self {
             manifest: Manifest {
                 version: VERSION,
@@ -227,7 +265,7 @@ impl Snapshot {
                 encoder_tail,
                 segments,
                 bytes: data.len(),
-                blake3: payload_digest(&data),
+                blake3,
                 images,
             },
             data,
@@ -241,6 +279,16 @@ impl Snapshot {
                 && payload_digest(&self.data) == self.manifest.blake3,
             "corrupt KV payload"
         );
+        self.validate_encoding()
+    }
+
+    /// Validation for a snapshot this process built and is about to publish. The manifest digest was computed
+    /// from these exact bytes when the snapshot was built, so re-hashing the payload here (hundreds of MB for a
+    /// long saved tail) would only delay the next same-session request; snapshots received from a peer still go
+    /// through `validate`.
+    pub fn validate_published(&self, fingerprint: &str, max_seq: usize, max_bytes: usize) -> Result<()> {
+        self.manifest.validate(fingerprint, max_seq, max_bytes)?;
+        ensure!(self.data.len() == self.manifest.bytes, "corrupt KV payload");
         self.validate_encoding()
     }
 
@@ -262,6 +310,22 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunked_payload_digest_matches_the_one_shot_digest() {
+        let data: Vec<u8> = (0..(3 << 20) + 12_345u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let whole = payload_digest(&data);
+        // Chunks below and above the 1 MiB rayon threshold, uneven tails, and a single chunk.
+        for chunk in [1, 4_096, (1 << 20) - 1, 1 << 20, (4 << 20) + 7] {
+            let mut hash = PayloadHasher::new();
+            data.chunks(chunk).for_each(|c| hash.update(c));
+            assert_eq!(hash.finalize(), whole, "chunk size {chunk}");
+        }
+        let small = &data[..1_000];
+        let mut hash = PayloadHasher::new();
+        small.chunks(7).for_each(|c| hash.update(c));
+        assert_eq!(hash.finalize(), payload_digest(small));
+    }
 
     #[test]
     fn truncation_is_exact_at_prompt_tail_and_divergence_boundaries() {
