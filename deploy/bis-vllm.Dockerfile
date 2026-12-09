@@ -4,6 +4,8 @@ ARG VLLM_IMAGE=docker.io/vllm/vllm-openai@sha256:a1ee9e877587c96b7fb36bfc9e92f46
 FROM ${VLLM_IMAGE} AS wheels
 USER root
 ARG TARGETARCH
+# sm_100a for B200, sm_103a for B300 and GB300. The kernels are compiled for one architecture.
+ARG DSUF_SM=sm_100a
 RUN test "$TARGETARCH" = amd64 && command -v nvcc && \
     apt-get update && apt-get install -y --no-install-recommends \
         build-essential ca-certificates clang-18 cmake curl git libclang-18-dev \
@@ -11,7 +13,7 @@ RUN test "$TARGETARCH" = amd64 && command -v nvcc && \
     rm -rf /var/lib/apt/lists/*
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo \
     CLANG_PATH=/usr/bin/clang-18 LIBCLANG_PATH=/usr/lib/llvm-18/lib \
-    DSUF_SM=sm_100a CARGO_PROFILE_RELEASE_PANIC=abort
+    DSUF_SM=${DSUF_SM} CARGO_PROFILE_RELEASE_PANIC=abort
 ENV PATH=/opt/cargo/bin:$PATH
 RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain none && \
     python3 -m pip install 'maturin>=1.9.4,<2'
@@ -21,7 +23,7 @@ COPY crates crates
 COPY adapters/vllm adapters/vllm
 RUN --mount=type=cache,target=/opt/cargo/registry \
     --mount=type=cache,target=/opt/cargo/git \
-    --mount=type=cache,id=ultrafast-bis-b200,target=/src/target \
+    --mount=type=cache,id=ultrafast-bis-${DSUF_SM},target=/src/target \
     cd crates/python && \
     maturin build --release --locked --compatibility linux --out /wheels && \
     python3 -m pip wheel --no-deps ../../adapters/vllm --wheel-dir /wheels
