@@ -107,14 +107,15 @@ impl Pending {
     }
     /// Waits, up to `timeout`, while an in-flight publication of `session` could let `prompt` reuse more than the
     /// `reusable` tokens the resident snapshot already offers. A snapshot reuses at most the prompt's common token
-    /// prefix with the captured tokens, so a publication whose common prefix is no longer than `reusable` cannot
-    /// help and is not waited for: with a shared prefix, each request's capture extends past what the next request
-    /// shares, and waiting would only add the publication time to every request. Returns true when nothing that
-    /// could help is still in flight.
+    /// prefix with the captured tokens, and never the prompt's last token, so a publication whose capped common prefix
+    /// is no longer than `reusable` cannot help and is not waited for: with a shared prefix, each request's capture
+    /// extends past what the next request shares, and waiting would only add the publication time to every request.
+    /// Returns true when nothing that could help is still in flight.
     pub fn wait_for_reuse(&self, session: &str, prompt: &[i32], reusable: usize, timeout: Duration) -> bool {
+        let most = prompt.len().saturating_sub(1);
         let helps = |sessions: &HashMap<String, VecDeque<Arc<[i32]>>>| {
             sessions.get(session).is_some_and(|queue| {
-                queue.iter().any(|tokens| tokens.iter().zip(prompt).take_while(|(a, b)| a == b).count() > reusable)
+                queue.iter().any(|tokens| tokens.iter().zip(&prompt[..most]).take_while(|(a, b)| a == b).count() > reusable)
             })
         };
         let sessions = self.sessions.lock().unwrap();
@@ -298,11 +299,14 @@ mod pending_tests {
         let turn = [1, 2, 3, 70, 71, 72, 80];
         assert!(!pending.wait_for_reuse("a", &turn, 3, Duration::from_millis(20)));
         // After the first publication finishes, only the follow-up turn's capture is in flight: it shares no more
-        // with `next` than the resident snapshot, but extends `turn` past 6 tokens.
+        // with `next` than the resident snapshot, but offers `turn` its first 6 tokens.
         pending.add("a", Arc::from(&turn[..]));
         pending.finish("a");
         assert!(pending.wait_for_reuse("a", &next, 3, Duration::ZERO));
-        assert!(!pending.wait_for_reuse("a", &turn, 6, Duration::from_millis(20)));
+        assert!(!pending.wait_for_reuse("a", &turn, 5, Duration::from_millis(20)));
+        // The last prompt token is always recomputed, so a resident snapshot covering 6 of `turn`'s 7 tokens leaves
+        // nothing for an identical in-flight capture to add.
+        assert!(pending.wait_for_reuse("a", &turn, 6, Duration::ZERO), "identical prompt, already fully reused");
     }
 
     #[test]
