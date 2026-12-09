@@ -91,12 +91,18 @@ impl Shared {
             let (mut job, mut candidate) = next.map_or((None, None), |(j, c)| (Some(j), c));
             if let Some(job) = job.as_mut() {
                 if let Some(pending) = self.pending.get() {
+                    // What the snapshot found at enqueue time already offers; a newer capture is worth waiting for
+                    // only if it could offer more.
+                    let reusable = candidate
+                        .as_ref()
+                        .and_then(|c| c.snapshot.as_ref())
+                        .map_or(0, |s| s.manifest.reusable_prefix(job.prompt()));
                     let started = std::time::Instant::now();
-                    pending.wait(&job.session, PUBLICATION_WAIT);
+                    pending.wait_for_reuse(&job.session, &job.tokens[..], reusable, PUBLICATION_WAIT);
                     let waited = started.elapsed();
                     if waited >= std::time::Duration::from_millis(1) {
                         deepseek_ultrafast_logging::diagnostic!(
-                            "KV admission waited for a same-session publication: ms={:.1}",
+                            "KV admission waited for a same-session publication: ms={:.1} reusable={reusable}",
                             waited.as_secs_f64() * 1e3
                         );
                     }

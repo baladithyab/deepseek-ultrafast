@@ -2,7 +2,7 @@ use anyhow::Result;
 use deepseek_ultrafast_engine::kvstore::ExportSlot;
 use deepseek_ultrafast_engine::model::Rank;
 use deepseek_ultrafast_kv_transfer::{ImageSpan, PeerCache, Revision, Snapshot, is_rdma_required};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, TryLockError, Weak, mpsc};
 use std::time::Duration;
 
@@ -76,29 +76,50 @@ impl Fences {
     }
 }
 
+/// Publications still in flight, per session, oldest first, with the tokens each one captured. Admission uses
+/// them to decide whether the next request of the same session should wait for the newest snapshot.
 #[derive(Default)]
 pub struct Pending {
-    sessions: Mutex<HashMap<String, usize>>,
+    sessions: Mutex<HashMap<String, VecDeque<Arc<[i32]>>>>,
     done: Condvar,
 }
 impl Pending {
-    fn add(&self, session: &str) {
-        *self.sessions.lock().unwrap().entry(session.into()).or_default() += 1;
+    fn add(&self, session: &str, tokens: Arc<[i32]>) {
+        self.sessions.lock().unwrap().entry(session.into()).or_default().push_back(tokens);
     }
+    /// The oldest publication of `session` finished; the publisher drains them in order.
     fn finish(&self, session: &str) {
+        self.remove(session, VecDeque::pop_front);
+    }
+    /// The publication just added for `session` was never queued.
+    fn cancel(&self, session: &str) {
+        self.remove(session, VecDeque::pop_back);
+    }
+    fn remove(&self, session: &str, pop: fn(&mut VecDeque<Arc<[i32]>>) -> Option<Arc<[i32]>>) {
         let mut sessions = self.sessions.lock().unwrap();
-        if let Some(n) = sessions.get_mut(session) {
-            *n -= 1;
-            if *n == 0 {
+        if let Some(queue) = sessions.get_mut(session) {
+            pop(queue);
+            if queue.is_empty() {
                 sessions.remove(session);
             }
         }
         self.done.notify_all();
     }
-    pub fn wait(&self, session: &str, timeout: Duration) -> bool {
+    /// Waits, up to `timeout`, while an in-flight publication of `session` could let `prompt` reuse more than the
+    /// `reusable` tokens the resident snapshot already offers. A snapshot reuses at most the prompt's common token
+    /// prefix with the captured tokens, so a publication whose common prefix is no longer than `reusable` cannot
+    /// help and is not waited for: with a shared prefix, each request's capture extends past what the next request
+    /// shares, and waiting would only add the publication time to every request. Returns true when nothing that
+    /// could help is still in flight.
+    pub fn wait_for_reuse(&self, session: &str, prompt: &[i32], reusable: usize, timeout: Duration) -> bool {
+        let helps = |sessions: &HashMap<String, VecDeque<Arc<[i32]>>>| {
+            sessions.get(session).is_some_and(|queue| {
+                queue.iter().any(|tokens| tokens.iter().zip(prompt).take_while(|(a, b)| a == b).count() > reusable)
+            })
+        };
         let sessions = self.sessions.lock().unwrap();
-        let (sessions, _) = self.done.wait_timeout_while(sessions, timeout, |s| s.contains_key(session)).unwrap();
-        !sessions.contains_key(session)
+        let (sessions, _) = self.done.wait_timeout_while(sessions, timeout, |s| helps(s)).unwrap();
+        !helps(&sessions)
     }
 }
 
@@ -210,7 +231,7 @@ impl Publisher {
             returned.lock().unwrap().push(slot);
             Ok(Arc::new(snapshot))
         });
-        self.pending.add(session);
+        self.pending.add(session, Arc::from(tokens));
         self.send
             .as_ref()
             .unwrap()
@@ -222,7 +243,7 @@ impl Publisher {
                 finish,
             })
             .map_err(|_| {
-                self.pending.finish(session);
+                self.pending.cancel(session);
                 anyhow::anyhow!("KV publication worker unavailable")
             })?;
         Ok(())
@@ -241,21 +262,60 @@ impl Drop for Publisher {
 mod pending_tests {
     use super::*;
 
+    const LONG: Duration = Duration::from_secs(5);
+
     #[test]
     fn waits_for_its_own_session_only() {
         let pending = Arc::new(Pending::default());
-        assert!(pending.wait("a", Duration::ZERO));
-        pending.add("a");
-        pending.add("a");
-        assert!(pending.wait("b", Duration::ZERO), "another session's publication");
-        assert!(!pending.wait("a", Duration::from_millis(20)), "in flight: the wait times out");
+        let prompt = [1, 2, 3, 4];
+        assert!(pending.wait_for_reuse("a", &prompt, 0, Duration::ZERO));
+        pending.add("a", Arc::from(&prompt[..]));
+        pending.add("a", Arc::from(&prompt[..]));
+        assert!(pending.wait_for_reuse("b", &prompt, 0, Duration::ZERO), "another session's publication");
+        assert!(!pending.wait_for_reuse("a", &prompt, 0, Duration::from_millis(20)), "in flight: the wait times out");
         let p = pending.clone();
         let t = std::thread::spawn(move || {
             p.finish("a");
             std::thread::sleep(Duration::from_millis(20));
             p.finish("a");
         });
-        assert!(pending.wait("a", Duration::from_secs(5)), "both publications finished");
+        assert!(pending.wait_for_reuse("a", &prompt, 0, LONG), "both publications finished");
         t.join().unwrap();
+    }
+
+    #[test]
+    fn skips_publications_that_cannot_extend_the_resident_reuse() {
+        let pending = Pending::default();
+        // The previous request shared the first three tokens, then had its own suffix and output.
+        pending.add("a", Arc::from(&[1, 2, 3, 70, 71, 72][..]));
+        let next = [1, 2, 3, 90, 91];
+        assert!(pending.wait_for_reuse("a", &next, 3, Duration::ZERO), "resident snapshot already covers the share");
+        assert!(pending.wait_for_reuse("a", &next, 4, Duration::ZERO));
+        // Nothing resident yet: the first publication is the only way to reuse the shared prefix.
+        assert!(!pending.wait_for_reuse("a", &next, 0, Duration::from_millis(20)));
+        assert!(!pending.wait_for_reuse("a", &next, 2, Duration::from_millis(20)));
+        // A follow-up turn that extends the captured sequence waits for it.
+        let turn = [1, 2, 3, 70, 71, 72, 80];
+        assert!(!pending.wait_for_reuse("a", &turn, 3, Duration::from_millis(20)));
+        // After the first publication finishes, only the follow-up turn's capture is in flight: it shares no more
+        // with `next` than the resident snapshot, but extends `turn` past 6 tokens.
+        pending.add("a", Arc::from(&turn[..]));
+        pending.finish("a");
+        assert!(pending.wait_for_reuse("a", &next, 3, Duration::ZERO));
+        assert!(!pending.wait_for_reuse("a", &turn, 6, Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn cancel_drops_the_newest_publication_and_finish_the_oldest() {
+        let pending = Pending::default();
+        pending.add("a", Arc::from(&[1, 2, 9][..]));
+        pending.add("a", Arc::from(&[1, 2, 3, 4][..]));
+        pending.cancel("a");
+        assert!(pending.wait_for_reuse("a", &[1, 2, 3, 4, 5], 2, Duration::ZERO), "the cancelled capture is gone");
+        pending.add("a", Arc::from(&[1, 2, 3, 4][..]));
+        pending.finish("a");
+        assert!(!pending.wait_for_reuse("a", &[1, 2, 3, 4, 5], 2, Duration::from_millis(20)), "the newer one stays");
+        pending.finish("a");
+        assert!(pending.wait_for_reuse("a", &[1, 2, 3, 4, 5], 0, Duration::ZERO), "all finished");
     }
 }
