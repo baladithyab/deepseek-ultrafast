@@ -99,7 +99,7 @@ flowchart TD
     D -- no --> L
 ```
 
-Events for the default scope carry no salt because the router hashes a salt-less request's blocks in the salt-less namespace; events for any other scope carry that scope as `cache_salt`. Set the default only where every request may share cached prefixes, such as a deployment that serves one organization. That is what vLLM's own prefix cache does with salt-less requests.
+Events for the default scope carry no salt because the router hashes a salt-less request's blocks in the salt-less namespace; events for any other scope carry that scope as `cache_salt`. Set the default only where every request may share cached prefixes, such as a deployment that serves one organization. That is what vLLM's own prefix cache does with salt-less requests. Measured on 2 replicas: eight salt-less requests sharing a 4,957-token system prompt all went to one worker, and the last seven each reused 4,949 tokens. BIS health checks are salt-less too, so they also land in the default scope: their 2-token snapshot replaces the shared one every 10–30 s per replica, and the next request after that recomputes the prefix.
 
 ## 4. Snapshots: capture, publication, restore
 
@@ -189,17 +189,17 @@ flowchart LR
 | Setting | Value | Why |
 | --- | --- | --- |
 | `resources.accelerator` | `B200:4`, `tensor_parallel_size: 4` | Engine runs TP4 |
-| `extra_engine_args` | `--max-num-seqs=1 --max-num-batched-tokens=4096 --max-model-len=16384 --max-num-queued-reqs=8 --max-num-queued-tokens=65536 --block-size=32 --no-enable-prefix-caching --enforce-eager --generation-config=vllm` | One request at a time; vLLM's own cache off; block size matches event blocks |
+| `extra_engine_args` | `--max-num-seqs=1 --max-num-batched-tokens=4096 --max-model-len=16384 --max-num-queued-reqs=8 --max-num-queued-tokens=65536 --block-size=32 --no-enable-prefix-caching --enforce-eager --generation-config=vllm --reasoning-parser=deepseek_v41` | One request at a time; vLLM's own cache off; block size matches event blocks. The BIS frontend refuses to start with `reasoning_parser: deepseek_v41` unless vLLM also has `--reasoning-parser` |
 | `custom_engine` | `framework: vllm`, `baseten_patches: false`, image by digest | Stock BIS vLLM worker around the patched `AsyncLLM` |
 | Worker env | `ULTRAFAST_NATIVE_ENGINE=1`, `ULTRAFAST_KV_EVENTS=1`, `TCS_ENABLED=0`, optional `ULTRAFAST_DEFAULT_CACHE_SCOPE` | Native engine on; events on; shared scope for salt-less requests |
 | `b10_routing_config` | `use_kv_events: true`, `router_active_request_weight: 300` | KV-aware routing that still spreads load |
-| Parsers | `chat_processor: deepseek_v41_flash`, `tool_call_parser: deepseek_v41`, `reasoning_parser: deepseek_v41` | V4.1 template, tool calls, reasoning split. Without a reasoning parser, thinking output lands in `content`; `deepseek_v41` is the BIS parser for this model and is being validated |
+| Parsers | `chat_processor: deepseek_v41_flash`, `tool_call_parser: deepseek_v41`, `reasoning_parser: deepseek_v41` | V4.1 template, tool calls, reasoning split. With the reasoning parser, thinking comes back in `reasoning_content` (unary and streaming); without it, it lands in `content` |
 | Sampling | `default_sampling_params: {temperature: 1, top_p: 1}`; clients send `top_k: 0` | The engine supports only neutral sampling |
 
 ## 8. Behavior and limits
 
 - **Throughput.** The engine serves one request per replica, so per-replica throughput is one stream's speed and extra concurrency only adds queueing. Saturated, unique prompts, thinking off: chat (1K in / 1K out) 467 tok/s per stream, 53.6K total TPM per replica; long context (7.5K in / 300 out) 564K total TPM per replica; code (30 in / 1K out) 1,124 tok/s per stream, 65.8K output TPM per replica. Per GPU, divide by 4.
-- **API surface.** `/v1/models`, Chat Completions, Completions, Responses and Anthropic Messages work, unary and streaming, including tool-call round trips. `temperature ≠ 1`, `n > 1`, stop strings, structured outputs and over-context prompts get 400. `logprobs` is accepted and ignored.
+- **API surface.** `/v1/models`, Chat Completions, Completions, Responses and Anthropic Messages work, unary and streaming, including tool-call round trips and separated reasoning on Chat. `temperature ≠ 1`, `n > 1`, stop strings, structured outputs and over-context prompts get 400. Anthropic `thinking: {type: enabled, budget_tokens}` gets 400, because BIS turns the budget into `thinking_token_budget`, which the engine cannot enforce. `logprobs` is accepted and ignored.
 - **Reuse.** Exact token prefixes only, one snapshot per scope, host memory only (no peer transfer). Sequences over 8,192 tokens are reused only near their tail and are not advertised.
 - **Failure.** Any engine error after startup ends the process with exit code 1, by design: the rank threads share GPU barriers and cannot recover one failed rank (see `engine::run`).
 
