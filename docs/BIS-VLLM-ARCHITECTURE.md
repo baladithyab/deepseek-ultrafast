@@ -99,7 +99,7 @@ flowchart TD
     D -- no --> L
 ```
 
-Events for the default scope carry no salt because the router hashes a salt-less request's blocks in the salt-less namespace; events for any other scope carry that scope as `cache_salt`. Set the default only where every request may share cached prefixes, such as a deployment that serves one organization. That is what vLLM's own prefix cache does with salt-less requests. Measured on 2 replicas: eight salt-less requests sharing a 4,957-token system prompt all went to one worker, and the last seven each reused 4,949 tokens. BIS health checks are salt-less too, so they also land in the default scope: their 2-token snapshot replaces the shared one every 10–30 s per replica, and the next request after that recomputes the prefix.
+Events for the default scope carry no salt because the router hashes a salt-less request's blocks in the salt-less namespace; events for any other scope carry that scope as `cache_salt`. Set the default only where every request may share cached prefixes, such as a deployment that serves one organization. That is what vLLM's own prefix cache does with salt-less requests. Measured on 2 replicas: eight salt-less requests sharing a 4,957-token system prompt all went to one worker, and the last seven each reused 4,949 tokens. Not yet measured: BIS health checks publish a small snapshot every 10–30 s per replica, and if they carry no salt they share the default scope, where their snapshot would replace the shared one.
 
 ## 4. Snapshots: capture, publication, restore
 
