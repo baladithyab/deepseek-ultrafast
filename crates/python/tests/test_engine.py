@@ -186,7 +186,7 @@ def test_reset_is_false_while_any_request_is_active_and_true_once_idle(engine):
 
 
 def test_local_prefix_reuse_is_scope_isolated_and_reset_invalidates_it(engine):
-    prefix = [0, *HELLO * 16]
+    prefix = [0, *HELLO * 80]  # 321 tokens: at least MIN_SNAPSHOT_TOKENS, so its capture is stored
     extended = [*prefix, CAPITAL[0]]
 
     async def cached(request_id, prompt, scope):
@@ -203,6 +203,8 @@ def test_local_prefix_reuse_is_scope_isolated_and_reset_invalidates_it(engine):
         assert await cached("anonymous", extended, "") == 0
         assert await cached("extend", extended, "test-scope") == len(prefix)
         assert await cached("unrelated", CAPITAL, "test-scope") == 0
+        # A request shorter than MIN_SNAPSHOT_TOKENS is not captured, so it leaves the long snapshot in place.
+        assert await cached("after-short", extended, "test-scope") == len(prefix)
         assert engine.reset_prefix_cache() is True
         assert await cached("after-reset", extended, "test-scope") == 0
 
@@ -217,9 +219,10 @@ def test_one_worker_publishes_the_prefix_it_can_restore_then_removes_it(engine):
     from vllm.config import KVEventsConfig
 
     block_size = 32
-    prefix = [0, *HELLO * 16]
+    prefix = [0, *HELLO * 80]  # 321 tokens: at least MIN_SNAPSHOT_TOKENS, so its capture is stored
     extended = [*prefix, CAPITAL[0]]
-    unrelated = CAPITAL * 13
+    unrelated = CAPITAL * 60  # 300 tokens: long enough to replace the snapshot
+    blocks = len(prefix) // block_size
     scope = "wire-smoke"
     endpoint = "inproc://ultrafast-native-kv-smoke"
     context = zmq.Context.instance()
@@ -257,15 +260,15 @@ def test_one_worker_publishes_the_prefix_it_can_restore_then_removes_it(engine):
             assert cached("wire-cold", prefix, scope) == 0
             stored = wait_for_event("BlockStored", lambda event: event.get("cache_salt") == scope)
             assert stored["block_size"] == block_size
-            assert stored["token_ids"] == prefix[: 2 * block_size]
+            assert stored["token_ids"] == prefix[: blocks * block_size]
             assert stored["medium"] == "CPU_TIER1"
-            assert len(stored["block_hashes"]) == 2
+            assert len(stored["block_hashes"]) == blocks
             assert cached("wire-warm", extended, scope) == len(prefix)
             assert cached("wire-boundary", prefix[:64], scope) == 63
             assert cached("wire-other", extended, "other-wire-scope") == 0
             assert cached("wire-replace", unrelated, scope) == 0
             wait_for_event(
-                "BlockRemoved", lambda event: event["block_hashes"] == stored["block_hashes"]
+                "BlockRemoved", lambda event: sorted(event["block_hashes"]) == sorted(stored["block_hashes"])
             )
             assert engine.reset_prefix_cache() is True
             wait_for_event("AllBlocksCleared")

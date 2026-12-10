@@ -21,6 +21,12 @@ pub enum Capture {
 /// encoder layer plus the compressor history: 32 KiB per token for DeepSeek-V4.1-Flash.
 const SNAPSHOT_TAIL: usize = deepseek_ultrafast_kv_transfer::SAVED_TAIL;
 
+/// Shortest sequence worth a snapshot. A scope holds one snapshot and the newest publication replaces it, so a short
+/// request (a 1-token health check, a ping) would evict a long shared prefix to save at most a few tokens of prefill.
+/// Below this length prefill costs about as much as restoring the snapshot's fixed state (~5 ms at B200 prefill
+/// rates), so these sequences are not captured and leave the resident snapshot in place.
+const MIN_SNAPSHOT_TOKENS: usize = 256;
+
 impl Capture {
     fn input_tokens(self, total: usize) -> Result<usize> {
         let generated = match self { Self::Prefill => 0, Self::Complete(n) => n };
@@ -217,6 +223,9 @@ impl Publisher {
         revision: Fence,
         phase: Capture,
     ) -> Result<()> {
+        if tokens.len() < MIN_SNAPSHOT_TOKENS {
+            return Ok(());
+        }
         let input_tokens = phase.input_tokens(tokens.len())?;
         let Some(slot) = take_slot(&mut self.slots.lock().unwrap(), phase) else {
             return Ok(());
