@@ -80,6 +80,7 @@ struct Shared {
 }
 
 const PUBLICATION_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+const FAULT_AFTER_TOKENS: usize = 32;
 
 impl Shared {
     fn peer(&self) -> &Arc<PeerCache> {
@@ -305,6 +306,9 @@ struct Worker<'a> {
     shared: &'a Shared,
     cached: Vec<i32>,
     decisions: usize,
+    /// Test hook: with `ULTRAFAST_FAULT_SEED` set, a request with that seed fails the engine after it has streamed
+    /// `FAULT_AFTER_TOKENS` tokens, through the same fatal path as a real rank error. Unset in normal serving.
+    fault_seed: Option<u64>,
 }
 
 impl<'a> Worker<'a> {
@@ -314,7 +318,8 @@ impl<'a> Worker<'a> {
         rk.set_sampling(0)?;
         let graph = rk.capture_spec()?;
         let restore = kvstore::RestoreSlot::new()?;
-        Ok(Worker { publisher: None, rk, r, chunk, shared, graph, restore, cached: vec![], decisions: 0 })
+        let fault_seed = std::env::var("ULTRAFAST_FAULT_SEED").ok().and_then(|v| v.parse().ok());
+        Ok(Worker { publisher: None, rk, r, chunk, shared, graph, restore, cached: vec![], decisions: 0, fault_seed })
     }
 
     fn publish(&self, job: &Job, tokens: &[i32], revision: Fence, phase: Capture) -> Result<()> {
@@ -421,6 +426,9 @@ impl<'a> Worker<'a> {
                 }
                 emitted.extend_from_slice(&new);
                 alive &= job.events.send(Event::Tokens(new)).is_ok();
+                if self.fault_seed == Some(job.seed) && emitted.len() >= FAULT_AFTER_TOKENS {
+                    anyhow::bail!("injected fault (ULTRAFAST_FAULT_SEED) after {} tokens", emitted.len());
+                }
             }
             prev = committed;
         }
