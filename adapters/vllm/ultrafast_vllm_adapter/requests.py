@@ -99,8 +99,9 @@ def check_sampling_params(params: SamplingParams) -> None:
         raise _reject("logprob_token_ids", "logprob_token_ids")
     if params.structured_outputs is not None:
         raise _reject("structured outputs", "structured_outputs")
-    if params.thinking_token_budget is not None:
-        raise _reject("thinking_token_budget", "thinking_token_budget")
+    # thinking_token_budget is accepted and not enforced: the engine cannot end reasoning early, so a request thinks
+    # until it closes </think> on its own or reaches max_tokens. Anthropic clients send budget_tokens with every
+    # thinking request, and BIS turns it into this field, so rejecting it would disable Messages thinking.
     if params.repetition_detection is not None:
         raise _reject("repetition_detection", "repetition_detection")
     if params.trace_decode_token_ids:

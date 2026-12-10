@@ -113,6 +113,11 @@ def test_neutral_values_of_unsupported_controls_are_accepted():
     )
 
 
+def test_a_thinking_budget_is_accepted_without_changing_the_plan():
+    budgeted = plan(make_request(params_kwargs={"thinking_token_budget": 1024, "max_tokens": 40}))
+    assert budgeted.max_tokens == 40 and budgeted.token_ids == [5, 6, 7]
+
+
 @pytest.mark.parametrize(
     ("fields", "parameter"),
     [
