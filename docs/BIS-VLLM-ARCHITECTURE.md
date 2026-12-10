@@ -99,7 +99,7 @@ flowchart TD
     D -- no --> L
 ```
 
-Events for the default scope carry no salt because the router hashes a salt-less request's blocks in the salt-less namespace; events for any other scope carry that scope as `cache_salt`. Set the default only where every request may share cached prefixes, such as a deployment that serves one organization. That is what vLLM's own prefix cache does with salt-less requests. Measured on 2 replicas: eight salt-less requests sharing a 4,957-token system prompt all went to one worker, and the last seven each reused 4,949 tokens. **Limit, measured:** BIS health checks are salt-less too, run about every 10 s per replica, and publish a 2-token snapshot into the default scope that replaces the shared one. A request sent 60 s after another with the same 4,579-token prefix reused 1 token in both trials; one sent right after reused 4,571. Salt-less traffic slower than the health interval keeps no shared prefix.
+Events for the default scope carry no salt because the router hashes a salt-less request's blocks in the salt-less namespace; events for any other scope carry that scope as `cache_salt`. Set the default only where every request may share cached prefixes, such as a deployment that serves one organization. That is what vLLM's own prefix cache does with salt-less requests. Measured on 2 replicas: eight salt-less requests sharing a 4,957-token system prompt all went to one worker, and the last seven each reused 4,949 tokens. BIS health checks are salt-less too and run about every 10 s per replica. Their 2-token snapshots used to replace the shared one, so a request 60 s after another with the same 4,579-token prefix reused 1 token. Sequences shorter than 256 tokens (`MIN_SNAPSHOT_TOKENS`) are now not captured, and the same test reuses 4,571.
 
 ## 4. Snapshots: capture, publication, restore
 
@@ -201,7 +201,7 @@ flowchart LR
 
 - **Throughput.** The engine serves one request per replica, so per-replica throughput is one stream's speed and extra concurrency only adds queueing. Saturated, unique prompts, thinking off: chat (1K in / 1K out) 467 tok/s per stream, 53.6K total TPM per replica; long context (7.5K in / 300 out) 564K total TPM per replica; code (30 in / 1K out) 1,124 tok/s per stream, 65.8K output TPM per replica. Per GPU, divide by 4.
 - **API surface.** `/v1/models`, Chat Completions, Completions, Responses and Anthropic Messages work, unary and streaming, including tool-call round trips, separated reasoning on Chat and `thinking` blocks on Messages. Anthropic `budget_tokens` is accepted but not enforced: reasoning ends on its own or at `max_tokens`. `temperature ≠ 1`, `n > 1`, stop strings, structured outputs, `logprobs` and over-context prompts get 400.
-- **Reuse.** Exact token prefixes only, one snapshot per scope, host memory only (no peer transfer). Sequences over 8,192 tokens are reused only near their tail and are not advertised.
+- **Reuse.** Exact token prefixes only, one snapshot per scope, host memory only (no peer transfer). Sequences shorter than 256 tokens are not stored. Sequences over 8,192 tokens are reused only near their tail and are not advertised.
 - **Failure.** Any engine error after startup ends the process with exit code 1, by design: the rank threads share GPU barriers and cannot recover one failed rank (see `engine::run`).
 
 ## 9. Commit map
@@ -218,3 +218,4 @@ flowchart LR
 | `6f4bc22`, `509b807` | Admission waits for a publication only when it could add reuse |
 | `b9a0da1` | Opt-in default scope for requests without `cache_salt` |
 | `741a701` | `thinking_token_budget` accepted without enforcement, so Anthropic Messages thinking works |
+| `72d2d26` | Sequences shorter than 256 tokens are not snapshotted, so health checks no longer evict a shared prefix |
