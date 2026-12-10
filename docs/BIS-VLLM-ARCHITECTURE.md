@@ -199,11 +199,22 @@ flowchart LR
 | `b10_routing_config` | `use_kv_events: true`, `router_active_request_weight: 300`, `router_queue_threshold: 1.0`, `router_queue_threshold_decode_tokens: 12288`, `router_queue_by_incoming_missing_isl: [[0, 16384]]` | KV-aware routing that still spreads load; the router queues excess requests and answers 429 past its cap |
 | Parsers | `chat_processor: deepseek_v41_flash`, `tool_call_parser: deepseek_v41`, `reasoning_parser: deepseek_v41` | V4.1 template, tool calls, reasoning split. With the reasoning parser, thinking comes back in `reasoning_content` (unary and streaming); without it, it lands in `content` |
 | Logprobs | `ignore_return_log_probs_for_worker: false` | BIS otherwise drops chat `logprobs` before the worker and answers 200 without them; with it, the adapter rejects them with 400 |
-| Sampling | `default_sampling_params: {temperature: 1, top_p: 1}`; clients send `top_k: 0` | The engine supports only neutral sampling |
+| Sampling | `default_sampling_params: {temperature: 1, top_p: 1, top_k: 0}` | The engine supports only neutral sampling. BIS fills an omitted `top_k` with 50, which the engine rejects, so `top_k: 0` must be a default; without it every request that omits `top_k` gets 400 |
 
 ## 8. Behavior and limits
 
-- **Throughput.** The engine serves one request per replica, so per-replica throughput is one stream's speed and extra concurrency only adds queueing. Saturated, unique prompts, thinking off: chat (1K in / 1K out) 467 tok/s per stream, 53.6K total TPM per replica; long context (7.5K in / 300 out) 564K total TPM per replica; code (30 in / 1K out) 1,124 tok/s per stream, 65.8K output TPM per replica. Per GPU, divide by 4.
+- **Throughput.** The engine serves one request per replica, so per-replica throughput is one stream's speed and extra concurrency only adds queueing. Batch-bench sweep (2026-12-10, 1 replica, concurrency 1–32, random prompts, thinking off, `ignore_eos` off), against the stock BIS SGLang config for the same model on B200×4:
+
+  | Shape, hardware | Per stream at c=1 | Best total TPM per replica | Per GPU | At c=32 |
+  |---|---|---|---|---|
+  | 1K in / ~600 out, UltraFast B200×4 | 478 tok/s, TPOT 1.9 ms | 88.5K (c=2) | 22K | 84% shed with 429, TTFT 12 s |
+  | same, UltraFast B300×4 | 679 tok/s, TPOT 1.25 ms | 134K (c=16) | 34K | 83% shed |
+  | same, stock SGLang B200×4 | 293 tok/s, TPOT 2.75 ms | 535K (c=32, still rising) | 134K | 0 errors, TPOT 7.7 ms, TTFT 0.46 s |
+  | 12K in / ~240 out, UltraFast B200×4 | 302 tok/s | 967K (c=2) | 242K | from c=4, 67–97% shed |
+  | same, UltraFast B300×4 | 339 tok/s | 1.08M (c=2) | 269K | from c=4, 73–97% shed |
+  | same, stock SGLang B200×4 | 185 tok/s | 3.52M (c=32) | 881K | 0 errors, TTFT 1.2 s |
+
+  UltraFast wins only on one stream: 1.6× (B200) to 2.3× (B300) the stock per-stream speed. From two concurrent requests the stock config matches it, and at 32 it serves 4–6× the tokens per GPU with no errors.
 - **API surface.** `/v1/models`, Chat Completions, Completions, Responses and Anthropic Messages work, unary and streaming, including tool-call round trips, separated reasoning on Chat and `thinking` blocks on Messages. Anthropic `budget_tokens` is accepted but not enforced: reasoning ends on its own or at `max_tokens`. `temperature ≠ 1`, `n > 1`, stop strings, structured outputs, `logprobs` and over-context prompts get 400.
 - **Reuse.** Exact token prefixes only, one snapshot per scope, host memory only (no peer transfer). Sequences shorter than 256 tokens are not stored. Sequences over 8,192 tokens are reused only near their tail and are not advertised.
 - **Cancellation.** A client that disconnects mid-stream ends the engine request (`finish=cancelled` after 202 tokens), and the next request starts at once (0.57 s end to end). A request that disconnects while queued is discarded when it reaches the head of the queue with 0 tokens generated; it never runs.
